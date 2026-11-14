@@ -94,13 +94,15 @@ See [legacy/README.md](legacy/README.md) for the run.sh scripts and
 
 ## Docker servers
 
-Docker copies of both servers run alongside the real ones, on this PC only. The real
-`legacy/Emily-Server/` and `legacy/HBM-Space-Server-3/` are untouched.
+Docker copies of both servers use the same ports as the legacy ones, so players join
+at the same addresses. Run either the legacy or the Docker copy of a server, never both
+(the second one can't get the port). The real `legacy/Emily-Server/` and
+`legacy/HBM-Space-Server-3/` are untouched.
 
-| Name | Copy of | Join at |
-| --- | --- | --- |
-| `emily-server` | Emily (Fabric 26.3, Java 25) | `localhost:25567` |
-| `hbm-server` | HBM Space (Forge 1.7.10, Java 8) | `localhost:25568` |
+| Name | Copy of | Join at (here) | Join at (players) |
+| --- | --- | --- | --- |
+| `emily-server` | Emily (Fabric 26.3, Java 25) | `localhost:25566` | `TFSMinecraft.chickenkiller.com:25566` |
+| `hbm-server` | HBM Space (Forge 1.7.10, Java 8) | `localhost:25565` | `TFSMinecraft.chickenkiller.com` |
 
 Everything goes through `docker.sh` in the repo root: `./docker.sh <name> <command>`.
 

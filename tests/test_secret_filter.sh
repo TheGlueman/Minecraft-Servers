@@ -50,6 +50,20 @@ check "--check passes the filtered file" eq "$?" 0
 git -C "$repo" commit -qm one
 sed -i 's/hunter2/changed/' "$repo/servers/a/server.properties"
 check "a new password alone is no change to git" test -z "$(git -C "$repo" status --porcelain)"
+# Setting changes aside and back (git stash, as pre-commit does) checks the file out:
+# that must work and bring the change back, with the secrets blank (git stores the
+# filtered copy, so the stash has no secrets to give back).
+printf 'motd=changed\n' >>"$repo/servers/a/server.properties"
+expected="$blanked
+motd=changed"
+git -C "$repo" stash -q
+check "git stash works on a filtered file" eq "$?" 0
+check "...checking out the stored copy (secrets blank)" \
+    grep -q '^rcon.password=$' "$repo/servers/a/server.properties"
+git -C "$repo" stash pop -q
+check "...and git stash pop brings the change back" eq "$?" 0
+check "...with the secrets blank" eq "$(cat "$repo/servers/a/server.properties")" "$expected"
+check "--install sets a pass-through checkout step" eq "$(git -C "$repo" config filter.server-secrets.smudge)" cat
 
 # A clone without the filter: --check stops the commit.
 plain="$tmp/plain"

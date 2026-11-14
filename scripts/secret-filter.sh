@@ -14,7 +14,10 @@
 # only to a secret is not a change to git. A file checked out from git has the secrets
 # blank: Docker sets rcon.password again on every start, and a blank
 # management-server-secret only matters if the management server is turned on (set a new
-# one then).
+# one then). The same goes for git stash, which pre-commit runs when a commit leaves
+# changes unstaged: a server.properties with unstaged changes comes back with its secrets
+# blank. Docker refills rcon.password at the next start; a secret you set by hand would
+# have to be set again.
 set -uo pipefail
 
 # The keys whose values never go into git, as an extended regex.
@@ -42,6 +45,12 @@ case "${1:-}" in
         # A filter that fails stops the commit instead of storing the file unfiltered.
         if [[ "$(git -C "$repo" config --local "filter.$filter_name.required")" != true ]]; then
             git -C "$repo" config --local "filter.$filter_name.required" true || exit 1
+        fi
+        # A required filter needs a checkout step too, or git refuses to check these files
+        # out at all (git stash, git checkout, pre-commit setting changes aside). Checking
+        # out changes nothing: the stored copy, with its blanks, is written as it is.
+        if [[ "$(git -C "$repo" config --local "filter.$filter_name.smudge")" != cat ]]; then
+            git -C "$repo" config --local "filter.$filter_name.smudge" cat || exit 1
         fi
         ;;
     --check)

@@ -45,7 +45,8 @@ mkdir -p "$server"
 cp -a --reflink=auto -- "$source_server/data" "$server/" || exit 1
 rm -rf -- "$server/data/logs" "$server/data/crash-reports"
 sed -e "s/^NAME=.*/NAME=$name/" -e 's/^GAME_PORT=.*/GAME_PORT=25596/' \
-    -e 's/^RCON_PORT=.*/RCON_PORT=25597/' "$source_server/server.conf" >"$server/server.conf"
+    -e 's/^RCON_PORT=.*/RCON_PORT=25597/' -e 's/^BIND_ADDRESS=.*/BIND_ADDRESS=127.0.0.1/' \
+    "$source_server/server.conf" >"$server/server.conf"
 
 # ds ARGS...: run the copy's docker.sh for e2e-test; sets out and rc, keeps a log.
 ds() {

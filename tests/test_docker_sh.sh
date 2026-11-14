@@ -120,6 +120,20 @@ printf 'motd=x\nserver-port=25601\n' >"$repo/docker/servers/selftest-t1/data/ser
 ds selftest-t1 status
 check "SERVER_PORT comes from server.properties" contains "$(cat "$tmp/docker-env")" "SERVER_PORT=25601 "
 
+# Something already listening on the game port (e.g. the legacy server): up says so.
+python3 -I -c 'import socket, time
+s = socket.socket(); s.bind(("127.0.0.1", 25590)); s.listen(); time.sleep(30)' &
+listener=$!
+for _ in $(seq 50); do
+    (: <>/dev/tcp/127.0.0.1/25590) 2>/dev/null && break
+    sleep 0.1
+done
+ds selftest-t1 up -d
+check "up: port in use stops with a clear message" \
+    eq "$rc:$(contains "$out" "port 25590 is already in use" && echo y)" "1:y"
+kill "$listener" 2>/dev/null
+wait "$listener" 2>/dev/null
+
 if [[ -n "$real_docker" ]] && "$real_docker" compose version >/dev/null 2>&1; then
     ln -sf -- "$real_docker" "$tmp/bin/docker"
     ds selftest-t1 status

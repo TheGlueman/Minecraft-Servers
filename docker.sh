@@ -430,6 +430,14 @@ case "$action" in
             attach_console tail
             exit $?
         fi
+        # Something else already has the game port: most likely the legacy copy of this
+        # server, which uses the same port. Say so rather than let Docker fail obscurely.
+        if (: <>"/dev/tcp/127.0.0.1/$GAME_PORT") 2>/dev/null; then
+            printf 'Error: port %s is already in use on this PC, so %s cannot start.\n' \
+                "$GAME_PORT" "$name" >&2
+            printf 'Is the legacy (run.sh) copy of this server, or another server, running?\n' >&2
+            exit 1
+        fi
         compose up -d || exit 1
         if [[ "$detach" == true ]]; then
             printf 'Started in the background: ./docker.sh %s attach to watch it.\n' "$name"
