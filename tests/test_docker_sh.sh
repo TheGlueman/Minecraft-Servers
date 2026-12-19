@@ -45,6 +45,9 @@ check "no arguments: usage, exit 2" eq "$rc" 2
 check "usage lists the servers" contains "$out" "{selftest-t1}"
 ds selftest-t1
 check "no command: exit 2" eq "$rc" 2
+# The real repo's copy: gui needs gui/app.py, which copy_tooling leaves out.
+out=$("$repo_root/docker.sh" gui --help 2>&1)
+check "gui --help runs the server page's script" contains "$out" "--port"
 ds nope up
 check "unknown server: exit 2" eq "$rc" 2
 check "unknown server: says so" contains "$out" "no Docker server named nope"

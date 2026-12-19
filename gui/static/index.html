@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Minecraft Servers</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2340a060'/%3E%3Crect x='3' y='3' width='4' height='4' fill='%23153'/%3E%3Crect x='9' y='3' width='4' height='4' fill='%23153'/%3E%3Crect x='6' y='7' width='4' height='5' fill='%23153'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <header class="top">
+      <a href="#/" class="brand">Minecraft Servers</a>
+      <div id="pc" class="pc" aria-label="This PC"></div>
+      <button id="new-button" class="button primary" type="button">
+        New server
+      </button>
+    </header>
+
+    <main id="main"></main>
+
+    <aside id="jobs" class="jobs" aria-label="Actions"></aside>
+
+    <dialog id="confirm">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-text"></p>
+        <div class="dialog-buttons">
+          <button value="cancel" class="button" type="submit">Cancel</button>
+          <button
+            value="ok"
+            id="confirm-ok"
+            class="button primary"
+            type="submit"
+          >
+            OK
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="new-dialog">
+      <form id="new-form" method="dialog">
+        <h2>New server</h2>
+        <p class="muted">
+          Makes docker/servers/&lt;name&gt;/ from a launcher instance: the
+          server jar, its mods (client-only ones left out) and a server.conf. It
+          does not start it.
+        </p>
+        <label
+          >Name
+          <input
+            name="name"
+            required
+            pattern="[a-z0-9][a-z0-9_\-]*"
+            placeholder="my-server"
+            autocomplete="off"
+          />
+          <small>Lowercase letters, digits, - and _.</small>
+        </label>
+        <label
+          >Instance
+          <select name="instance" required>
+            <option value="">Loading…</option>
+          </select>
+        </label>
+        <label
+          >RAM
+          <input name="ram" value="8G" required pattern="[1-9][0-9]*[MGmg]" />
+          <small>Like 8G or 6144M.</small>
+        </label>
+        <label class="check"
+          ><input type="checkbox" name="no_mods" /> No mods (a plain
+          server)</label
+        >
+        <div class="dialog-buttons">
+          <button value="cancel" class="button" type="button" id="new-cancel">
+            Cancel
+          </button>
+          <button value="ok" class="button primary" type="submit">
+            Make it
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

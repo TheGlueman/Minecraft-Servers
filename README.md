@@ -53,6 +53,9 @@ Players on the same PC join at `localhost:<GAME_PORT>` (shown by `new`, and in
 that port on your router. If a mod still breaks the server because it is client-only,
 add it to `SYNC_EXCLUDE` in `server.conf` and delete it from `data/mods/`.
 
+Or do it all from a web page: `./docker.sh gui`, then open <http://localhost:8765>
+(see [The server page](#the-server-page)).
+
 All the commands (`down`, `backup`, `restart`, `status`, `sync`, ...) are in
 [Docker servers](#docker-servers) below. The `emily-server` and `hbm-server` folders
 are this repo's own servers (settings only; worlds aren't in git): delete them from
@@ -136,6 +139,26 @@ of each kind:
 Players see backup start/finish/failure messages in chat. A crash never triggers a
 backup.
 
+### The server page
+
+`./docker.sh gui` runs a web page for all the Docker servers at <http://localhost:8765>
+(`--port` to change it) until you press Ctrl+C. Stopping the page leaves the servers, and
+any action already running, alone.
+
+- **Every server at a glance:** running, starting, crashed or stopped; players online
+  and their names; CPU and RAM; uptime; version; address; the last backup.
+- **A page per server:** graphs of CPU, RAM and players over the last hour (kept while
+  the page runs), world and backup sizes, each kind of backup, and the live log with a
+  box for server commands.
+- **This PC:** CPU, RAM, swap and free disk at the top.
+- **Actions:** start, stop (with a backup, now, or without one), restart, backup now,
+  sync mods (shows the plan, then asks before applying it) and new server (pick an
+  instance from the launchers). Each one runs `docker.sh`, exactly as on the command
+  line, and shows its output live; a shutdown's 10-second warning can be cancelled.
+
+It only listens on this PC (127.0.0.1) and has no login, so nothing else on your
+network can open it.
+
 ### How a Docker server is put together
 
 Each server is just a folder, `docker/servers/<name>/`, holding:
@@ -164,6 +187,7 @@ fill it in, put the server's files in `docker/servers/<name>/data/`, then
 ```bash
 Minecraft-Servers/
 ├── docker.sh             runs the Docker servers: up, down, backup, logs, console... (see its top)
+├── gui/                  the server page (./docker.sh gui): app.py and static/ (the page)
 ├── scripts/              shared by both setups: sync-mods.py, DNS updater + systemd unit,
 │                         secret-filter.sh (keeps secrets in server.properties out of git)
 ├── tests/                tests/run.sh: checks for docker.sh, the backup hooks and sync-mods
@@ -195,7 +219,7 @@ Run these after changing any of the scripts:
 
 ```sh
 tests/run.sh          # fast: backup pruning and hooks, docker.sh checks, the secrets filter,
-                      # sync-mods (seconds)
+                      # sync-mods, new-server and the server page (seconds)
 tests/run.sh --e2e    # also runs a throwaway copy of emily-server through up, backup,
                       # restart, down and crashes (a few minutes; emily-server must be stopped)
 ```

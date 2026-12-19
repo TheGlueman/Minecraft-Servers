@@ -13,6 +13,7 @@
 !/scripts/
 !/docker/
 !/docker.sh
+!/gui/
 !/tests/
 # The end-to-end test's throwaway server copy.
 /tests/work/

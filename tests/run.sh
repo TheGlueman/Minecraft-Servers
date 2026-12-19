@@ -3,7 +3,8 @@
 #                  tests/run.sh --e2e    also the Docker end-to-end test (a few minutes)
 #
 # Fast tests: the backup pruning and hook scripts, docker.sh's argument and server.conf
-# checks, the server.properties secrets filter, and sync-mods.py. None of them touch the
+# checks, the server.properties secrets filter, sync-mods.py, new-server.py and the
+# server page (gui/app.py). None of them touch the
 # real servers. (shellcheck and the formatters run in pre-commit: see
 # .pre-commit-config.yaml.) The end-to-end test runs a throwaway copy of emily-server; see
 # tests/e2e_docker.sh.
@@ -32,7 +33,7 @@ step() {
 for test in "$tests_dir"/test_*.sh; do
     step "$(basename -- "$test")" bash "$test"
 done
-step test_sync_mods.py python3 -I -B -m unittest discover -s "$tests_dir" -p 'test_*.py'
+step 'Python tests' python3 -I -B -m unittest discover -s "$tests_dir" -p 'test_*.py'
 if [[ "$e2e" == true ]]; then
     step e2e_docker.sh bash "$tests_dir/e2e_docker.sh"
 fi

@@ -135,7 +135,7 @@ repos:
         entry: tests/run.sh
         language: system
         pass_filenames: false
-        files: ^(docker\.sh|docker/|scripts/|tests/|ruff\.toml)
+        files: ^(docker\.sh|docker/|gui/|scripts/|tests/|ruff\.toml)
 
       # This repo: no password or secret in a staged server.properties, even in a clone
       # where the filter that blanks them is not set up (it reads the staged copies itself,

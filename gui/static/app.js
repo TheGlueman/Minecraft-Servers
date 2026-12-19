@@ -1,0 +1,1190 @@
+"use strict";
+
+// The server page for docker.sh: polls /api/state, draws the cards or one server's page,
+// and runs actions through the API (which runs docker.sh). No libraries.
+
+const POLL_MS = 3000;
+const HISTORY_MS = 10000;
+const JOB_POLL_MS = 1000;
+const LOG_LINES = 2000;
+const HOUR = 3600;
+
+let state = null;
+let route = null;
+let historyData = null;
+let historyTimer = null;
+let log = null; // { name, source, ended }
+const jobs = new Map(); // id -> { view, lines, collapsed, polling }
+
+// ------------------------------------------------------------------ helpers
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(
+      child instanceof Node ? child : document.createTextNode(String(child)),
+    );
+  }
+  return node;
+}
+
+// update: give CONTAINER these children, but only if they differ from what it shows.
+// The page redraws every few seconds; replacing a button that hasn't changed would lose
+// a click that lands mid-redraw (and the hover).
+function update(container, ...children) {
+  const next = el("div", {}, ...children);
+  if (next.innerHTML !== container.innerHTML)
+    container.replaceChildren(...next.childNodes);
+}
+
+// withServer: run FN with the server's latest status (buttons outlive the poll they came from).
+function withServer(name, fn) {
+  return () => {
+    const server = state?.servers?.find((s) => s.name === name);
+    if (server) fn(server);
+  };
+}
+
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs))
+    node.setAttribute(key, value);
+  for (const child of children.flat()) {
+    if (child === null || child === undefined) continue;
+    node.append(
+      child instanceof Node ? child : document.createTextNode(String(child)),
+    );
+  }
+  return node;
+}
+
+function bytes(value) {
+  if (value === null || value === undefined) return "–";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let n = value;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
+}
+
+function percent(value) {
+  return value === null || value === undefined
+    ? "–"
+    : `${value.toFixed(value < 10 ? 1 : 0)}%`;
+}
+
+function duration(seconds) {
+  if (seconds === null || seconds === undefined) return "–";
+  const s = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m`;
+  return `${s}s`;
+}
+
+function ago(iso) {
+  if (!iso) return "never";
+  const seconds = (Date.now() - new Date(iso).getTime()) / 1000;
+  return `${duration(seconds)} ago`;
+}
+
+function bar(fraction) {
+  const f = Math.max(0, Math.min(1, fraction || 0));
+  const kind = f > 0.9 ? "bad" : f > 0.75 ? "warn" : "";
+  return el(
+    "div",
+    { class: `bar ${kind}` },
+    el("span", { style: `width:${(f * 100).toFixed(1)}%` }),
+  );
+}
+
+async function api(path, body) {
+  const options = body
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Minecraft-GUI": "1" },
+        body: JSON.stringify(body),
+      }
+    : {};
+  const response = await fetch(path, options);
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = { error: `HTTP ${response.status}` };
+  }
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function busyJob(name) {
+  return (state?.jobs || []).find((j) => j.server === name && !j.done) || null;
+}
+
+const STATE_TEXT = {
+  running: "Running",
+  starting: "Starting",
+  restarting: "Restarting",
+  unhealthy: "Not answering",
+  crashed: "Crashed",
+  stopped: "Stopped",
+};
+
+function pill(server) {
+  const job = busyJob(server.name);
+  if (job) return el("span", { class: "pill state-busy" }, `${job.title}…`);
+  return el(
+    "span",
+    { class: `pill state-${server.state}` },
+    STATE_TEXT[server.state] || server.state,
+  );
+}
+
+function isUp(server) {
+  return ["running", "starting", "unhealthy", "restarting"].includes(
+    server.state,
+  );
+}
+
+function address(server) {
+  const lan = state?.pc?.lan;
+  const port = server.game_port;
+  if (server.bind_address === "0.0.0.0" && lan)
+    return `localhost:${port} · ${lan}:${port}`;
+  return `${server.bind_address === "0.0.0.0" ? "localhost" : server.bind_address}:${port}`;
+}
+
+function playersText(server) {
+  if (!isUp(server)) return "–";
+  if (server.players === null || server.players === undefined) {
+    return server.state === "starting" ? "starting…" : "can't ask";
+  }
+  return `${server.players} / ${server.max_players}`;
+}
+
+// ------------------------------------------------------------------ dialogs
+
+function ask(title, text, okLabel = "OK", danger = false) {
+  const dialog = document.getElementById("confirm");
+  document.getElementById("confirm-title").textContent = title;
+  document.getElementById("confirm-text").textContent = text;
+  const ok = document.getElementById("confirm-ok");
+  ok.textContent = okLabel;
+  ok.className = `button ${danger ? "danger" : "primary"}`;
+  ok.hidden = false;
+  dialog.querySelector(".choices")?.remove();
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener(
+      "close",
+      () => resolve(dialog.returnValue === "ok"),
+      { once: true },
+    );
+  });
+}
+
+// choose: a dialog with one button per choice; resolves to the chosen value or null.
+function choose(title, text, choices) {
+  const dialog = document.getElementById("confirm");
+  document.getElementById("confirm-title").textContent = title;
+  document.getElementById("confirm-text").textContent = text;
+  document.getElementById("confirm-ok").hidden = true;
+  dialog.querySelector(".choices")?.remove();
+  const list = el(
+    "div",
+    { class: "choices" },
+    choices.map((c) =>
+      el(
+        "button",
+        {
+          class: `button ${c.danger ? "danger" : ""}`,
+          type: "submit",
+          value: c.value,
+        },
+        el(
+          "span",
+          {},
+          el("strong", {}, c.label),
+          c.help ? el("br") : null,
+          c.help ? el("small", {}, c.help) : null,
+        ),
+      ),
+    ),
+  );
+  dialog.querySelector("p").after(list);
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener(
+      "close",
+      () =>
+        resolve(
+          dialog.returnValue && dialog.returnValue !== "cancel"
+            ? dialog.returnValue
+            : null,
+        ),
+      { once: true },
+    );
+  });
+}
+
+// ------------------------------------------------------------------ actions
+
+async function runAction(name, action) {
+  try {
+    const job = await api(`/api/action/${encodeURIComponent(name)}`, {
+      action,
+    });
+    addJob(job);
+    await refresh();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+async function startServer(server) {
+  await runAction(server.name, "start");
+}
+
+async function stopServer(server) {
+  const online = server.players ? `${server.players} player(s) online. ` : "";
+  const choice = await choose(
+    `Stop ${server.name}?`,
+    `${online}How should it stop?`,
+    [
+      {
+        value: "stop",
+        label: "Stop with a backup",
+        help: "Warns players 10 seconds ahead if anyone is on, stops cleanly, then makes a full backup.",
+      },
+      {
+        value: "stop-now",
+        label: "Stop now, with a backup",
+        help: "No warning to players.",
+      },
+      {
+        value: "stop-no-backup",
+        label: "Stop without a backup",
+        help: "Warns players, stops cleanly, makes no backup.",
+        danger: true,
+      },
+    ],
+  );
+  if (choice) await runAction(server.name, choice);
+}
+
+async function restartServer(server) {
+  const ok = await ask(
+    `Restart ${server.name}?`,
+    "Warns players 10 seconds ahead if anyone is on, stops cleanly, makes a full backup, then starts it again.",
+    "Restart",
+  );
+  if (ok) await runAction(server.name, "restart");
+}
+
+async function backupServer(server) {
+  const ok = await ask(
+    `Back up ${server.name} now?`,
+    "A live backup: players stay on (the world isn't saved to disk while it copies).",
+    "Back up",
+  );
+  if (ok) await runAction(server.name, "backup");
+}
+
+async function syncServer(server) {
+  const ok = await ask(
+    `Sync ${server.name}'s mods?`,
+    "First shows what would change from its launcher profile (nothing is changed yet). You then choose whether to apply it.",
+    "Show the plan",
+  );
+  if (ok) await runAction(server.name, "sync-plan");
+}
+
+function actionButtons(server, { compact = false } = {}) {
+  const busy = Boolean(busyJob(server.name));
+  const small = compact ? "small" : "";
+  const buttons = [];
+  if (isUp(server)) {
+    buttons.push(
+      el(
+        "button",
+        {
+          class: `button ${small}`,
+          disabled: busy,
+          onclick: withServer(server.name, stopServer),
+        },
+        "Stop",
+      ),
+      el(
+        "button",
+        {
+          class: `button ${small}`,
+          disabled: busy,
+          onclick: withServer(server.name, restartServer),
+        },
+        "Restart",
+      ),
+      el(
+        "button",
+        {
+          class: `button ${small}`,
+          disabled: busy,
+          onclick: withServer(server.name, backupServer),
+        },
+        "Backup now",
+      ),
+    );
+  } else {
+    buttons.push(
+      el(
+        "button",
+        {
+          class: `button primary ${small}`,
+          disabled: busy,
+          onclick: withServer(server.name, startServer),
+        },
+        "Start",
+      ),
+    );
+    if (server.has_profile) {
+      buttons.push(
+        el(
+          "button",
+          {
+            class: `button ${small}`,
+            disabled: busy,
+            onclick: withServer(server.name, syncServer),
+          },
+          "Sync mods",
+        ),
+      );
+    }
+  }
+  return el("div", { class: "actions" }, buttons);
+}
+
+// ------------------------------------------------------------------ jobs panel
+
+function addJob(view) {
+  if (jobs.has(view.id)) return;
+  jobs.set(view.id, {
+    view,
+    lines: [],
+    collapsed: false,
+    polling: false,
+    next: 0,
+  });
+  pollJob(view.id);
+  drawJobs();
+}
+
+async function pollJob(id) {
+  const job = jobs.get(id);
+  if (!job || job.polling) return;
+  job.polling = true;
+  try {
+    while (jobs.has(id)) {
+      const view = await api(`/api/job/${id}?after=${job.next}`);
+      job.lines.push(...view.lines);
+      job.next = view.next;
+      job.view = view;
+      drawJobs();
+      if (view.done) {
+        refresh();
+        break;
+      }
+      await new Promise((r) => setTimeout(r, JOB_POLL_MS));
+    }
+  } catch {
+    // The page (or the job) went away; stop polling.
+  } finally {
+    job.polling = false;
+  }
+}
+
+function jobStatus(view) {
+  if (!view.done) return el("span", { class: "pill state-busy" }, "Running");
+  if (view.returncode === 0)
+    return el("span", { class: "pill state-running" }, "Done");
+  return el(
+    "span",
+    { class: "pill state-crashed" },
+    `Failed (${view.returncode})`,
+  );
+}
+
+function jobButtons(id, job) {
+  const { view } = job;
+  const buttons = [];
+  if (view.cancellable) {
+    buttons.push(
+      el(
+        "button",
+        {
+          class: "button danger",
+          onclick: () => api(`/api/cancel/${id}`, {}).catch(() => {}),
+        },
+        "Cancel the shutdown",
+      ),
+    );
+  }
+  const planReady =
+    view.done &&
+    view.returncode === 0 &&
+    view.title === "Sync mods: plan" &&
+    !job.lines.some((l) => l.startsWith("Nothing to do"));
+  if (planReady) {
+    buttons.push(
+      el(
+        "button",
+        {
+          class: "button primary",
+          onclick: async () => {
+            const ok = await ask(
+              `Apply this plan to ${view.server}?`,
+              "The current mods and configs are backed up first. The plan is worked out again as it applies: the same as above, unless the launcher profile changed since.",
+              "Apply",
+            );
+            if (ok) {
+              jobs.delete(id);
+              drawJobs();
+              await runAction(view.server, "sync-apply");
+            }
+          },
+        },
+        "Apply this plan",
+      ),
+    );
+  }
+  return buttons;
+}
+
+// drawJobs: one box per job, kept between redraws (only the parts that changed are redrawn,
+// so a click on Cancel always lands).
+function drawJobs() {
+  const panel = document.getElementById("jobs");
+  for (const node of [...panel.children])
+    if (!jobs.has(node.dataset.job)) node.remove();
+  for (const [id, job] of jobs) {
+    let node = panel.querySelector(`[data-job="${CSS.escape(id)}"]`);
+    if (!node) {
+      node = el(
+        "div",
+        { class: "job", "data-job": id },
+        el(
+          "div",
+          { class: "job-head" },
+          el("span", { class: "status" }),
+          el("strong", {}, `${job.view.server}: ${job.view.title}`),
+          el("span", { class: "controls" }),
+        ),
+        el("pre", {}),
+        el("div", { class: "job-extra" }),
+      );
+      panel.append(node);
+    }
+    const { view } = job;
+    node.classList.toggle("collapsed", job.collapsed);
+    update(node.querySelector(".status"), jobStatus(view));
+    update(
+      node.querySelector(".controls"),
+      el(
+        "button",
+        {
+          class: "button small",
+          onclick: () => {
+            job.collapsed = !job.collapsed;
+            drawJobs();
+          },
+        },
+        job.collapsed ? "Show" : "Hide",
+      ),
+      view.done
+        ? el(
+            "button",
+            {
+              class: "button small",
+              onclick: () => {
+                jobs.delete(id);
+                drawJobs();
+              },
+            },
+            "Close",
+          )
+        : null,
+    );
+    const pre = node.querySelector("pre");
+    const text = job.lines.join("\n") || "…";
+    if (pre.textContent !== text) {
+      const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+      pre.textContent = text;
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+    const extra = node.querySelector(".job-extra");
+    const buttons = jobButtons(id, job);
+    update(extra, buttons);
+    extra.hidden = !buttons.length;
+  }
+}
+
+// ------------------------------------------------------------------ PC strip
+
+function drawPc() {
+  const pc = state?.pc;
+  const box = document.getElementById("pc");
+  if (!pc || !pc.ram_total) {
+    box.replaceChildren();
+    return;
+  }
+  const item = (label, fraction, text) =>
+    el(
+      "div",
+      { class: "pc-item" },
+      el("span", { class: "label" }, label),
+      bar(fraction),
+      el("span", {}, text),
+    );
+  const items = [
+    item("CPU", (pc.cpu || 0) / 100, percent(pc.cpu)),
+    item(
+      "RAM",
+      pc.ram_used / pc.ram_total,
+      `${bytes(pc.ram_used)} / ${bytes(pc.ram_total)}`,
+    ),
+  ];
+  if (pc.swap_total) {
+    items.push(
+      item(
+        "Swap",
+        pc.swap_used / pc.swap_total,
+        `${bytes(pc.swap_used)} / ${bytes(pc.swap_total)}`,
+      ),
+    );
+  }
+  items.push(
+    item(
+      "Disk",
+      1 - pc.disk_free / pc.disk_total,
+      `${bytes(pc.disk_free)} free`,
+    ),
+  );
+  box.replaceChildren(...items);
+}
+
+// ------------------------------------------------------------------ home
+
+function card(server) {
+  const uptime =
+    server.started && isUp(server)
+      ? duration(Date.now() / 1000 - server.started)
+      : "–";
+  const ramText =
+    server.mem !== null && server.mem !== undefined
+      ? `${bytes(server.mem)} (heap ${server.ram_allocation})`
+      : `heap ${server.ram_allocation}`;
+  const memFraction =
+    server.mem && server.ram_allocation_bytes
+      ? server.mem / (server.ram_allocation_bytes * 1.5)
+      : 0;
+  return {
+    head: [
+      el(
+        "h2",
+        {},
+        el(
+          "a",
+          { href: `#/server/${encodeURIComponent(server.name)}` },
+          server.name,
+        ),
+      ),
+      pill(server),
+    ],
+    facts: [
+      el("dt", {}, "Version"),
+      el("dd", {}, `Minecraft ${server.mc_version} · ${server.loader}`),
+      el("dt", {}, "Players"),
+      el(
+        "dd",
+        {},
+        playersText(server),
+        server.player_names?.length
+          ? el(
+              "span",
+              { class: "muted" },
+              ` · ${server.player_names.join(", ")}`,
+            )
+          : null,
+      ),
+      el("dt", {}, "CPU"),
+      el("dd", {}, isUp(server) ? `${percent(server.cpu)} of the PC` : "–"),
+      el("dt", {}, "RAM"),
+      el("dd", {}, isUp(server) ? [ramText, bar(memFraction)] : ramText),
+      el("dt", {}, "Uptime"),
+      el(
+        "dd",
+        {},
+        uptime,
+        server.restarts
+          ? el(
+              "span",
+              { class: "muted" },
+              ` · ${server.restarts} crash restart(s)`,
+            )
+          : null,
+      ),
+      el("dt", {}, "Address"),
+      el("dd", {}, address(server)),
+      el("dt", {}, "Last backup"),
+      el("dd", {}, lastBackup(server)),
+    ],
+    actions: [
+      actionButtons(server, { compact: true }),
+      el(
+        "a",
+        {
+          href: `#/server/${encodeURIComponent(server.name)}`,
+          class: "button small",
+        },
+        "Details",
+      ),
+    ],
+  };
+}
+
+function lastBackup(server) {
+  const backups = server.backups || {};
+  let best = null;
+  for (const kind of ["auto", "manual", "shutdown"]) {
+    const b = backups[kind];
+    if (b?.newest_time && (!best || b.newest_time > best.time))
+      best = { kind, time: b.newest_time };
+  }
+  return best ? `${ago(best.time)} (${best.kind})` : "none yet";
+}
+
+function drawHome() {
+  const main = document.getElementById("main");
+  const servers = state?.servers || [];
+  if (!servers.length) {
+    main.replaceChildren(
+      el(
+        "div",
+        { class: "empty" },
+        state
+          ? "No Docker servers yet. Make one with “New server”."
+          : "Loading…",
+      ),
+    );
+    return;
+  }
+  let cards = main.querySelector(".cards");
+  const names = servers.map((s) => s.name).join("\n");
+  if (!cards || cards.dataset.names !== names) {
+    cards = el(
+      "div",
+      { class: "cards", "data-names": names },
+      servers.map(() =>
+        el(
+          "article",
+          { class: "card" },
+          el("div", { class: "card-head" }),
+          el("dl", { class: "facts" }),
+          el("div", { class: "card-head" }),
+        ),
+      ),
+    );
+    main.replaceChildren(cards);
+  }
+  servers.forEach((server, i) => {
+    const parts = card(server);
+    const [head, facts, actions] = cards.children[i].children;
+    update(head, parts.head);
+    update(facts, parts.facts);
+    update(actions, parts.actions);
+  });
+}
+
+// ------------------------------------------------------------------ server page
+
+function chart({ title, points, index, color, max, format, now }) {
+  const width = 600;
+  const height = 120;
+  const start = now - HOUR;
+  const values = points
+    .map((p) => p[index])
+    .filter((v) => v !== null && v !== undefined);
+  const top = Math.max(max ?? 0, ...values, 1) * (max ? 1 : 1.15);
+  const x = (t) => ((t - start) / HOUR) * width;
+  const y = (v) => height - 4 - (v / top) * (height - 16);
+  const segments = [];
+  let current = [];
+  for (const p of points) {
+    const v = p[index];
+    if (v === null || v === undefined || p[0] < start) {
+      if (current.length) segments.push(current);
+      current = [];
+    } else {
+      current.push([x(p[0]), y(v)]);
+    }
+  }
+  if (current.length) segments.push(current);
+  const shapes = [];
+  for (const seg of segments) {
+    const line = seg
+      .map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`)
+      .join(" ");
+    if (seg.length > 1) {
+      shapes.push(
+        svg("polygon", {
+          points: `${seg[0][0].toFixed(1)},${height} ${line} ${seg.at(-1)[0].toFixed(1)},${height}`,
+          fill: color,
+          "fill-opacity": "0.15",
+        }),
+      );
+    }
+    shapes.push(
+      svg("polyline", {
+        points: line,
+        fill: "none",
+        stroke: color,
+        "stroke-width": "2",
+        "vector-effect": "non-scaling-stroke",
+      }),
+    );
+  }
+  const grid = [0.5, 1].map((f) => [
+    svg("line", {
+      class: "grid",
+      x1: 0,
+      x2: width,
+      y1: y(top * f),
+      y2: y(top * f),
+      "vector-effect": "non-scaling-stroke",
+    }),
+    svg("text", { class: "axis", x: 4, y: y(top * f) + 11 }, format(top * f)),
+  ]);
+  const latest = values.length ? format(values.at(-1)) : "–";
+  return el(
+    "div",
+    { class: "chart" },
+    el("h3", {}, title, el("span", {}, `now ${latest} · last hour`)),
+    svg(
+      "svg",
+      {
+        viewBox: `0 0 ${width} ${height}`,
+        preserveAspectRatio: "none",
+        role: "img",
+        "aria-label": `${title}, last hour`,
+      },
+      grid,
+      shapes,
+    ),
+  );
+}
+
+function tile(label, value, sub) {
+  return el(
+    "div",
+    { class: "tile" },
+    el("div", { class: "label" }, label),
+    el("div", { class: "value" }, value),
+    sub ? el("div", { class: "sub" }, sub) : null,
+  );
+}
+
+function drawServerPage(name) {
+  const main = document.getElementById("main");
+  const server = state?.servers?.find((s) => s.name === name);
+  if (!state) {
+    main.replaceChildren(el("div", { class: "empty" }, "Loading…"));
+    return;
+  }
+  if (!server) {
+    main.replaceChildren(
+      el(
+        "div",
+        { class: "empty" },
+        `No Docker server named ${name}. `,
+        el("a", { href: "#/" }, "Back"),
+      ),
+    );
+    return;
+  }
+  // Built once per visit; later updates only redraw the parts that change, so the log and
+  // the command box keep their place.
+  if (!main.querySelector(`[data-server="${CSS.escape(name)}"]`)) {
+    main.replaceChildren(
+      el(
+        "div",
+        { "data-server": name },
+        el("a", { href: "#/", class: "back" }, "← All servers"),
+        el("div", { id: "head", class: "page-head" }),
+        el("div", { id: "tiles", class: "tiles" }),
+        el(
+          "section",
+          { class: "section" },
+          el("h2", {}, "Last hour"),
+          el("div", { id: "charts", class: "charts" }, "Collecting…"),
+        ),
+        el(
+          "section",
+          { class: "section" },
+          el("h2", {}, "Backups"),
+          el("div", { id: "backups" }),
+        ),
+        el(
+          "section",
+          { class: "section" },
+          el("h2", {}, "Log and console"),
+          el("div", { id: "log", class: "log", "aria-live": "off" }),
+          el(
+            "form",
+            {
+              class: "console",
+              id: "console",
+              onsubmit: (e) => sendCommand(e, name),
+            },
+            el("input", {
+              name: "command",
+              placeholder:
+                "Server command, like: say hello  ·  whitelist add Alex  ·  time set day",
+              autocomplete: "off",
+            }),
+            el("button", { class: "button primary", type: "submit" }, "Send"),
+          ),
+        ),
+      ),
+    );
+    openLog(name);
+    loadHistory(name);
+  }
+  const up = isUp(server);
+  update(
+    document.getElementById("head"),
+    el("h1", {}, server.name),
+    pill(server),
+    actionButtons(server),
+  );
+  const memSub = server.ram_allocation_bytes
+    ? `heap ${server.ram_allocation}`
+    : null;
+  update(
+    document.getElementById("tiles"),
+    tile(
+      "Players",
+      playersText(server),
+      server.player_names?.length
+        ? server.player_names.join(", ")
+        : up
+          ? "nobody on"
+          : null,
+    ),
+    tile(
+      "CPU",
+      up ? percent(server.cpu) : "–",
+      `of the PC (${state.pc.cores || "?"} threads)`,
+    ),
+    tile("RAM", up ? bytes(server.mem) : "–", memSub),
+    tile(
+      "Uptime",
+      up && server.started ? duration(Date.now() / 1000 - server.started) : "–",
+      server.restarts
+        ? `${server.restarts} crash restart(s)`
+        : server.state === "crashed"
+          ? `exit code ${server.exit_code}`
+          : null,
+    ),
+    tile("Version", `${server.mc_version}`, server.loader),
+    tile(
+      "Address",
+      `localhost:${server.game_port}`,
+      server.bind_address === "0.0.0.0"
+        ? `network: ${state.pc.lan || "this PC's address"}:${server.game_port}`
+        : "this PC only",
+    ),
+    tile(
+      "World",
+      bytes(server.world_size),
+      `whole folder ${bytes(server.data_size)}`,
+    ),
+    tile(
+      "Backups",
+      bytes(server.backups?.total_size),
+      `last: ${lastBackup(server)}`,
+    ),
+  );
+  drawBackups(server);
+  drawCharts(server);
+  // The log ends when the server stops; pick it up again once it is back.
+  if (log && log.name === name && log.ended && up) openLog(name);
+}
+
+function drawBackups(server) {
+  const rows = ["auto", "manual", "shutdown"].map((kind) => {
+    const b = server.backups?.[kind] || {};
+    return el(
+      "tr",
+      {},
+      el(
+        "td",
+        {},
+        {
+          auto: "Automatic (every 24h)",
+          manual: "Manual (live)",
+          shutdown: "Shutdown (full)",
+        }[kind],
+      ),
+      el("td", {}, b.count ?? 0),
+      el(
+        "td",
+        {},
+        b.newest_time
+          ? `${new Date(b.newest_time).toLocaleString()} (${ago(b.newest_time)})`
+          : "none",
+      ),
+      el("td", {}, bytes(b.newest_size)),
+    );
+  });
+  update(
+    document.getElementById("backups"),
+    el(
+      "table",
+      {},
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          el("th", {}, "Kind"),
+          el("th", {}, "Kept"),
+          el("th", {}, "Newest"),
+          el("th", {}, "Size"),
+        ),
+      ),
+      el("tbody", {}, rows),
+    ),
+    el(
+      "p",
+      { class: "muted" },
+      `In docker/servers/${server.name}/backups/ · the newest 10 of each kind are kept.`,
+    ),
+  );
+}
+
+function drawCharts(server) {
+  const box = document.getElementById("charts");
+  if (!historyData) return;
+  const now = Date.now() / 1000;
+  const points = historyData.points;
+  box.replaceChildren(
+    chart({
+      title: "CPU (% of the PC)",
+      points,
+      index: 1,
+      color: "var(--chart-cpu)",
+      max: 10,
+      format: (v) => `${v.toFixed(v < 10 ? 1 : 0)}%`,
+      now,
+    }),
+    chart({
+      title: "RAM",
+      points,
+      index: 2,
+      color: "var(--chart-ram)",
+      max: server.ram_allocation_bytes || 0,
+      format: bytes,
+      now,
+    }),
+    chart({
+      title: "Players",
+      points,
+      index: 3,
+      color: "var(--chart-players)",
+      max: 2,
+      format: (v) => `${Math.round(v)}`,
+      now,
+    }),
+  );
+}
+
+async function loadHistory(name) {
+  clearTimeout(historyTimer);
+  if (route?.page !== "server" || route.name !== name) return;
+  try {
+    historyData = await api(`/api/history/${encodeURIComponent(name)}`);
+    const server = state?.servers?.find((s) => s.name === name);
+    if (server && document.getElementById("charts")) drawCharts(server);
+  } catch {
+    // Try again at the next tick.
+  }
+  historyTimer = setTimeout(() => loadHistory(name), HISTORY_MS);
+}
+
+function logLine(text, cls) {
+  const box = document.getElementById("log");
+  if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  let kind = cls;
+  if (!kind && /\b(WARN|WARNING)\b/.test(text)) kind = "warn";
+  if (!kind && /\b(ERROR|FATAL|Exception)\b/.test(text)) kind = "error";
+  box.append(el("div", { class: kind || null }, text));
+  while (box.childElementCount > LOG_LINES) box.firstElementChild.remove();
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function closeLog() {
+  if (log?.source) log.source.close();
+  log = null;
+}
+
+function openLog(name) {
+  closeLog();
+  const box = document.getElementById("log");
+  if (box) box.replaceChildren();
+  const source = new EventSource(`/api/log/${encodeURIComponent(name)}`);
+  log = { name, source, ended: false };
+  source.onmessage = (event) => logLine(JSON.parse(event.data));
+  source.addEventListener("end", () => {
+    source.close();
+    if (log?.source === source) log.ended = true;
+    logLine("(the log stopped: the server is not running)", "me");
+  });
+  source.onerror = () => {
+    source.close();
+    if (log?.source === source) log.ended = true;
+  };
+}
+
+async function sendCommand(event, name) {
+  event.preventDefault();
+  const input = event.target.elements.command;
+  const command = input.value.trim();
+  if (!command) return;
+  const server = state?.servers?.find((s) => s.name === name);
+  if (command.replace(/^\//, "").toLowerCase() === "stop") {
+    input.value = "";
+    if (server) await stopServer(server);
+    return;
+  }
+  input.value = "";
+  logLine(`> ${command}`, "me");
+  try {
+    const result = await api(`/api/command/${encodeURIComponent(name)}`, {
+      command,
+    });
+    for (const line of (result.output || "(no reply)").split("\n"))
+      logLine(line, "me");
+  } catch (error) {
+    logLine(`! ${error.message}`, "error");
+  }
+}
+
+// ------------------------------------------------------------------ new server
+
+async function openNewDialog() {
+  const dialog = document.getElementById("new-dialog");
+  const form = document.getElementById("new-form");
+  const select = form.elements.instance;
+  select.replaceChildren(el("option", { value: "" }, "Loading…"));
+  dialog.showModal();
+  try {
+    const instances = await api("/api/instances");
+    select.replaceChildren(
+      el(
+        "option",
+        { value: "" },
+        instances.length
+          ? "Pick one…"
+          : "No Modrinth or CurseForge instances found",
+      ),
+      ...instances.map((i) =>
+        el("option", { value: i.path }, `${i.name} (${i.launcher})`),
+      ),
+    );
+  } catch (error) {
+    select.replaceChildren(el("option", { value: "" }, error.message));
+  }
+}
+
+async function submitNew(event) {
+  event.preventDefault();
+  const form = event.target;
+  const body = {
+    name: form.elements.name.value.trim(),
+    instance: form.elements.instance.value,
+    ram: form.elements.ram.value.trim(),
+    no_mods: form.elements.no_mods.checked,
+  };
+  try {
+    const job = await api("/api/new", body);
+    document.getElementById("new-dialog").close();
+    form.reset();
+    addJob(job);
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+// ------------------------------------------------------------------ routing and polling
+
+function parseRoute() {
+  const match = location.hash.match(/^#\/server\/(.+)$/);
+  return match
+    ? { page: "server", name: decodeURIComponent(match[1]) }
+    : { page: "home" };
+}
+
+function draw() {
+  drawPc();
+  if (route.page === "server") drawServerPage(route.name);
+  else drawHome();
+}
+
+async function refresh() {
+  try {
+    state = await api("/api/state");
+    // Actions started elsewhere (another tab, before a reload) still show up.
+    for (const job of state.jobs) if (!job.done) addJob(job);
+  } catch {
+    // Keep the last state; the next poll tries again.
+  }
+  draw();
+}
+
+function onRoute() {
+  const next = parseRoute();
+  if (route && route.page === next.page && route.name === next.name) return;
+  route = next;
+  closeLog();
+  historyData = null;
+  clearTimeout(historyTimer);
+  document.getElementById("main").replaceChildren();
+  draw();
+}
+
+window.addEventListener("hashchange", onRoute);
+document.getElementById("new-button").addEventListener("click", openNewDialog);
+document.getElementById("new-form").addEventListener("submit", submitNew);
+document
+  .getElementById("new-cancel")
+  .addEventListener("click", () =>
+    document.getElementById("new-dialog").close(),
+  );
+onRoute();
+refresh();
+setInterval(refresh, POLL_MS);

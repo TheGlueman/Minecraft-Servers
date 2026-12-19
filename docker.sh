@@ -4,6 +4,9 @@
 #   ./docker.sh new <name> <instance> [--no-mods] [--ram 8G]
 #         Make a new server from a Modrinth or CurseForge instance (a name or a folder):
 #         server.conf, the server jar and the instance's mods. See scripts/new-server.py.
+#   ./docker.sh gui [--port 8765]
+#         A web page for all the servers at http://localhost:8765: status, players, CPU and
+#         RAM, backups, log and console, and the actions below. See gui/app.py.
 #   ./docker.sh <name> up [-d] [--no-restart]
 #         Start. Without -d, stay attached: the live log, and type server commands. Ctrl+C
 #         or "stop" shuts down with a backup; Ctrl+D or closing the window detaches and
@@ -45,12 +48,17 @@ usage() {
     local IFS='|'
     printf 'Usage: %s {%s} {%s} [options]\n' "$0" "${names[*]:-name}" "$commands"
     printf '       %s new <name> <instance> [--no-mods] [--ram 8G]\n' "$0"
+    printf '       %s gui [--port 8765]\n' "$0"
     printf 'See the comments at the top of %s for what each command does.\n' "$0"
 }
 
 if [[ "${1:-}" == new ]]; then
     shift
     exec python3 -I "$repo_root/scripts/new-server.py" "$@"
+fi
+if [[ "${1:-}" == gui ]]; then
+    shift
+    exec python3 -I "$repo_root/gui/app.py" "$@"
 fi
 if [[ $# -lt 2 ]]; then
     usage >&2
