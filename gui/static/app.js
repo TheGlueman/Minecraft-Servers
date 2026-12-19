@@ -314,6 +314,202 @@ async function syncServer(server) {
   if (ok) await runAction(server.name, "sync-plan");
 }
 
+const KIND_TEXT = {
+  auto: "Automatic",
+  manual: "Manual",
+  shutdown: "Shutdown",
+  prerestore: "Before a restore",
+};
+
+// restoreServer: pick a backup, then how; runs docker.sh NAME restore BACKUP [...].
+function restoreServer(server) {
+  const files = server.backups?.files || [];
+  if (!files.length) {
+    alert(`${server.name} has no backups yet.`);
+    return;
+  }
+  const running = isUp(server);
+  const dialog = document.getElementById("restore-dialog");
+  const form = document.getElementById("restore-form");
+  document.getElementById("restore-title").textContent =
+    `Restore ${server.name} from a backup`;
+  // update() goes through el(), which skips the null parts.
+  update(
+    document.getElementById("restore-text"),
+    running
+      ? el(
+          "strong",
+          { class: "warn-text" },
+          `${server.name} is running${server.players ? ` with ${server.players} player(s) on` : ""}. `,
+        )
+      : null,
+    running
+      ? "It will be stopped (players get a 10-second warning), backed up as it is now, restored, and started again. "
+      : "",
+    "Its data/ folder becomes exactly what the backup holds; the mod jars, logs and cache stay as they are now. ",
+    running
+      ? "That backup is kept as “Before a restore”, so the restore can be undone."
+      : "Backing up first keeps how it is now as “Before a restore”, so the restore can be undone.",
+  );
+  document.getElementById("restore-list").replaceChildren(
+    ...files.map((file, i) =>
+      el(
+        "label",
+        {},
+        el("input", {
+          type: "radio",
+          name: "backup",
+          value: file.name,
+          checked: i === 0,
+        }),
+        el(
+          "span",
+          {},
+          el("strong", {}, new Date(file.time).toLocaleString()),
+          ` · ${KIND_TEXT[file.kind] || file.kind} · ${bytes(file.size)} · ${ago(file.time)}`,
+          file.live
+            ? el(
+                "small",
+                { class: "warn-text" },
+                "Live backup: no Distant Horizons data. The current far terrain is kept, and may show newer land until players go near it.",
+              )
+            : null,
+        ),
+      ),
+    ),
+  );
+  const startRow = document.getElementById("restore-start-row");
+  startRow.hidden = running;
+  form.elements.start.checked = false;
+  document
+    .getElementById("restore-buttons")
+    .replaceChildren(
+      el(
+        "button",
+        { class: "button", value: "cancel", type: "submit" },
+        "Cancel",
+      ),
+      ...(running
+        ? [
+            el(
+              "button",
+              { class: "button danger", value: "backup", type: "submit" },
+              "Stop, back up and restore",
+            ),
+          ]
+        : [
+            el(
+              "button",
+              { class: "button danger", value: "no-backup", type: "submit" },
+              "Restore without a backup",
+            ),
+            el(
+              "button",
+              { class: "button primary", value: "backup", type: "submit" },
+              "Back up now, then restore",
+            ),
+          ]),
+    );
+  dialog.returnValue = "";
+  dialog.showModal();
+  dialog.addEventListener(
+    "close",
+    async () => {
+      const how = dialog.returnValue;
+      if (how !== "backup" && how !== "no-backup") return;
+      const backup = form.elements.backup.value;
+      try {
+        const job = await api(
+          `/api/action/${encodeURIComponent(server.name)}`,
+          {
+            action: "restore",
+            backup,
+            no_backup: how === "no-backup",
+            start: !running && form.elements.start.checked,
+          },
+        );
+        addJob(job);
+        await refresh();
+      } catch (error) {
+        alert(error.message);
+      }
+    },
+    { once: true },
+  );
+}
+
+// ------------------------------------------------------------------ the outside check
+
+async function checkOutside(server) {
+  try {
+    await api(`/api/outside/${encodeURIComponent(server.name)}`, {});
+    await refresh();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+// outsideLines: what the last check from the internet found, as a list of nodes.
+function outsideLines(server, { short = false } = {}) {
+  if (!server.public) return ["this PC only (BIND_ADDRESS 127.0.0.1)"];
+  const { checking, last } = server.outside || {};
+  if (checking) return ["checking from the internet…"];
+  if (!last)
+    return [isUp(server) ? "not checked yet" : "checked when it's running"];
+  const when = ago(new Date(last.checked * 1000).toISOString());
+  const lines = [];
+  if (last.error) {
+    lines.push(
+      el("span", { class: "bad-text" }, `Could not check: ${last.error}`),
+    );
+  } else if (last.online) {
+    lines.push(
+      el("strong", { class: "ok-text" }, "Reachable from the internet"),
+      short
+        ? ` · ${when}`
+        : ` at ${last.address} · ${last.version || "?"} · ${last.players ?? "?"} / ${last.max_players ?? "?"} players · checked ${when}`,
+    );
+  } else {
+    lines.push(
+      el("strong", { class: "bad-text" }, "Not reachable from the internet"),
+      short ? ` · ${when}` : ` at ${last.address} · checked ${when}`,
+    );
+    if (!short)
+      lines.push(
+        el(
+          "p",
+          { class: "muted" },
+          `Forward TCP port ${last.port} on your router to this PC (${state?.pc?.lan || "its network address"}). If it was stopped or still starting at that time, check again now it's running.`,
+        ),
+      );
+  }
+  if (last.measured && !short)
+    lines.push(
+      el(
+        "p",
+        { class: "muted" },
+        `The status service gave its saved result from ${ago(new Date(last.measured * 1000).toISOString())}; it keeps results a few minutes.`,
+      ),
+    );
+  if (last.dns_missing)
+    lines.push(
+      el(
+        "p",
+        { class: "warn-text" },
+        `${last.hostname} doesn't point anywhere (no DNS record found).`,
+      ),
+    );
+  else if (last.dns_mismatch)
+    lines.push(
+      el(
+        "p",
+        { class: "warn-text" },
+        `${last.hostname} points to ${last.dns_ips.join(", ")}, but this network's public IP is ${last.public_ip}: the DNS updater (scripts/dns-updater.sh) may not have caught up.`,
+      ),
+    );
+  return lines;
+}
+
 function actionButtons(server, { compact = false } = {}) {
   const busy = Boolean(busyJob(server.name));
   const small = compact ? "small" : "";
@@ -348,6 +544,7 @@ function actionButtons(server, { compact = false } = {}) {
         "Backup now",
       ),
     );
+    if (!compact) buttons.push(restoreButton(server, busy, small));
   } else {
     buttons.push(
       el(
@@ -373,8 +570,21 @@ function actionButtons(server, { compact = false } = {}) {
         ),
       );
     }
+    if (!compact) buttons.push(restoreButton(server, busy, small));
   }
   return el("div", { class: "actions" }, buttons);
+}
+
+function restoreButton(server, busy, small) {
+  return el(
+    "button",
+    {
+      class: `button ${small}`,
+      disabled: busy || !server.backups?.files?.length,
+      onclick: withServer(server.name, restoreServer),
+    },
+    "Restore…",
+  );
 }
 
 // ------------------------------------------------------------------ jobs panel
@@ -650,6 +860,8 @@ function card(server) {
       el("dd", {}, address(server)),
       el("dt", {}, "Last backup"),
       el("dd", {}, lastBackup(server)),
+      el("dt", {}, "Internet"),
+      el("dd", {}, outsideLines(server, { short: true })),
     ],
     actions: [
       actionButtons(server, { compact: true }),
@@ -668,7 +880,7 @@ function card(server) {
 function lastBackup(server) {
   const backups = server.backups || {};
   let best = null;
-  for (const kind of ["auto", "manual", "shutdown"]) {
+  for (const kind of ["auto", "manual", "shutdown", "prerestore"]) {
     const b = backups[kind];
     if (b?.newest_time && (!best || b.newest_time > best.time))
       best = { kind, time: b.newest_time };
@@ -837,6 +1049,12 @@ function drawServerPage(name) {
         el(
           "section",
           { class: "section" },
+          el("h2", {}, "From the internet"),
+          el("div", { id: "outside", class: "outside" }),
+        ),
+        el(
+          "section",
+          { class: "section" },
           el("h2", {}, "Last hour"),
           el("div", { id: "charts", class: "charts" }, "Collecting…"),
         ),
@@ -927,14 +1145,41 @@ function drawServerPage(name) {
       `last: ${lastBackup(server)}`,
     ),
   );
+  drawOutside(server);
   drawBackups(server);
   drawCharts(server);
   // The log ends when the server stops; pick it up again once it is back.
   if (log && log.name === name && log.ended && up) openLog(name);
 }
 
+function drawOutside(server) {
+  update(
+    document.getElementById("outside"),
+    el("div", {}, outsideLines(server)),
+    server.public
+      ? el(
+          "button",
+          {
+            class: "button small",
+            disabled: !isUp(server) || server.outside?.checking,
+            title: isUp(server) ? "" : "Start the server first",
+            onclick: withServer(server.name, checkOutside),
+          },
+          "Check from the internet",
+        )
+      : null,
+    server.public
+      ? el(
+          "p",
+          { class: "muted" },
+          "Asks mcsrvstat.us (a public Minecraft status service) to connect from the internet, as a player would. Checked on its own every hour while it runs and this page is open.",
+        )
+      : null,
+  );
+}
+
 function drawBackups(server) {
-  const rows = ["auto", "manual", "shutdown"].map((kind) => {
+  const rows = ["auto", "manual", "shutdown", "prerestore"].map((kind) => {
     const b = server.backups?.[kind] || {};
     return el(
       "tr",
@@ -946,6 +1191,7 @@ function drawBackups(server) {
           auto: "Automatic (every 24h)",
           manual: "Manual (live)",
           shutdown: "Shutdown (full)",
+          prerestore: "Before a restore (full)",
         }[kind],
       ),
       el("td", {}, b.count ?? 0),
@@ -981,7 +1227,7 @@ function drawBackups(server) {
     el(
       "p",
       { class: "muted" },
-      `In docker/servers/${server.name}/backups/ · the newest 10 of each kind are kept.`,
+      `In docker/servers/${server.name}/backups/ · the newest 10 of each kind are kept (5 from before a restore). Use “Restore…” above to put one back.`,
     ),
   );
 }

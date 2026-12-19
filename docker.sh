@@ -17,6 +17,14 @@
 #         stop cleanly, then make a full backup. --now skips the warning.
 #   ./docker.sh <name> restart [--now]    down, then start again in the background
 #   ./docker.sh <name> backup             live backup now; players stay on
+#   ./docker.sh <name> restore BACKUP [--no-backup] [--start]
+#         Put a backup back (BACKUP: a file name in its backups/ folder). A running server is
+#         stopped first (with the warning) and backed up; a stopped one is backed up unless
+#         --no-backup. These backups are <name>-<time>-prerestore.tar.gz (newest 5 kept).
+#         data/ then becomes exactly what the backup holds, except what backups leave out
+#         on purpose (mod jars, logs, cache; Distant Horizons for live backups), which stays
+#         as it is now. It is unpacked beside data/ first, so a damaged backup changes
+#         nothing. Starts the server again if it was running, or with --start.
 #   ./docker.sh <name> logs               follow the log (Ctrl+C only stops watching)
 #   ./docker.sh <name> console [COMMAND]  type server commands (no log), or send one
 #   ./docker.sh <name> attach             the "up" view for a server already running
@@ -33,12 +41,13 @@
 #   <name>-<time>-auto.tar.gz      live, every 24h of uptime (without Distant Horizons)
 #   <name>-<time>-manual.tar.gz    live, from "backup" (without Distant Horizons)
 #   <name>-<time>-shutdown.tar.gz  full, from down/restart/Ctrl+C, made while the server is off
+#   <name>-<time>-prerestore.tar.gz  full, made by restore just before it (newest 5 kept)
 # A crash never triggers a backup: no shutdown backup is made if the server was not running
 # or did not stop cleanly, and "restart" then leaves it down so you can look first.
 set -uo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-commands='up|down|restart|backup|logs|console|attach|status|sync'
+commands='up|down|restart|backup|restore|logs|console|attach|status|sync'
 
 usage() {
     local names=() f
@@ -230,11 +239,37 @@ print(env.get("EXCLUDES", ""))
     lock="$backup_dir/.mc-backup-lock"
 }
 
-# shutdown {down|restart} NOW NO_BACKUP: warn, stop cleanly, full backup, then remove the
-# containers (down) or start them again (restart). Returns 0 when done, 1 on failure, and
-# 2 if a second Ctrl+C cancelled it during the warning (the server keeps running).
+# full_backup KIND: back up the stopped server's data/ to backups/<name>-<time>-KIND.tar.gz:
+# everything but the live excludes, Distant Horizons included (nothing is running, so its
+# databases are safe to copy). Needs read_config. Sets backup_archive. Fails if it failed.
+full_backup() {
+    local kind=$1 tar_excludes=() patterns pattern partial
+    IFS=',' read -ra patterns <<<"${excludes:-}"
+    for pattern in "${patterns[@]}"; do
+        [[ -n "$pattern" && "$pattern" != DistantHorizons* ]] && tar_excludes+=("--exclude=$pattern")
+    done
+    backup_archive="$backup_dir/$name-$(date +%Y%m%d-%H%M%S)-$kind.tar.gz"
+    partial="$backup_archive.partial"
+    trap 'rm -f -- "$partial"; exit 130' INT TERM
+    printf 'Full backup to %s...\n' "$backup_archive"
+    if tar -czf "$partial" -C "$data_dir" "${tar_excludes[@]}" . \
+        && mv -- "$partial" "$backup_archive"; then
+        trap - INT TERM
+        printf 'Backup done: %s (%s)\n' "$backup_archive" "$(du -h -- "$backup_archive" | cut -f1)"
+        return 0
+    fi
+    rm -f -- "$partial"
+    trap - INT TERM
+    printf 'Error: the %s backup failed.\n' "$kind" >&2
+    return 1
+}
+
+# shutdown {down|restart} NOW NO_BACKUP [KIND]: warn, stop cleanly, full backup (named KIND,
+# default shutdown), then remove the containers (down) or start them again (restart).
+# Returns 0 when done, 1 on failure, and 2 if a second Ctrl+C cancelled it during the
+# warning (the server keeps running).
 shutdown() {
-    local how=$1 now=$2 no_backup=$3 id
+    local how=$1 now=$2 no_backup=$3 kind=${4:-shutdown} id
     if ! id=$(running_id); then
         printf 'Server %s is not running (stopped or crashed). No backup made.\n' "$name"
         if [[ "$how" == down ]]; then
@@ -259,14 +294,6 @@ shutdown() {
         wait_healthy 300
     fi
 
-    # The live excludes minus Distant Horizons: nothing will be running, so its databases
-    # are safe to copy.
-    local tar_excludes=() patterns pattern
-    IFS=',' read -ra patterns <<<"${excludes:-}"
-    for pattern in "${patterns[@]}"; do
-        [[ -n "$pattern" && "$pattern" != DistantHorizons* ]] && tar_excludes+=("--exclude=$pattern")
-    done
-
     # Take the backup lock first (waiting for a running live backup to finish), so the
     # warning's 10 seconds are true, and keep it until the backups container is stopped, so
     # no live backup can start meanwhile.
@@ -280,7 +307,9 @@ shutdown() {
     local online cancelled=false
     [[ "$now" == true ]] || online=$(players_online)
     if [[ "$now" != true && "${online:-}" != 0 ]]; then
-        if [[ "$how" == restart ]]; then
+        if [[ "$kind" == prerestore ]]; then
+            say yellow "Stopping in 10 seconds to put an older backup back. You will be disconnected."
+        elif [[ "$how" == restart ]]; then
             say yellow "Restarting in 10 seconds for a backup. You will be disconnected; back in about 2 minutes."
         else
             say yellow "Stopping in 10 seconds for a backup. You will be disconnected."
@@ -339,22 +368,17 @@ shutdown() {
         return 1
     fi
 
-    local archive partial backup_ok=false
-    archive="$backup_dir/$name-$(date +%Y%m%d-%H%M%S)-shutdown.tar.gz"
-    partial="$archive.partial"
-    trap 'rm -f -- "$partial"; exit 130' INT TERM
-    printf 'Server stopped. Full backup to %s...\n' "$archive"
-    if tar -czf "$partial" -C "$data_dir" "${tar_excludes[@]}" . \
-        && mv -- "$partial" "$archive"; then
+    local backup_ok=false
+    printf 'Server stopped. '
+    if full_backup "$kind"; then
         backup_ok=true
-        printf 'Backup done: %s (%s)\n' "$archive" "$(du -h -- "$archive" | cut -f1)"
-        "$repo_root/docker/backup-hooks/prune.sh" "$backup_dir" "$keep" shutdown \
-            || printf 'Warning: pruning old shutdown backups failed.\n' >&2
-    else
-        rm -f -- "$partial"
-        printf 'Error: shutdown backup failed.\n' >&2
+        # Pre-restore backups are pruned by restore itself, once the restore is done: the
+        # backup being put back may be the oldest of them.
+        if [[ "$kind" == shutdown ]]; then
+            "$repo_root/docker/backup-hooks/prune.sh" "$backup_dir" "$keep" shutdown \
+                || printf 'Warning: pruning old shutdown backups failed.\n' >&2
+        fi
     fi
-    trap - INT TERM
 
     if [[ "$how" == down ]]; then
         if [[ "$backup_ok" != true ]]; then
@@ -376,6 +400,119 @@ shutdown() {
         return 1
     fi
     printf 'Started in the background: ./docker.sh %s attach to watch it.\n' "$name"
+    return 0
+}
+
+# keep_unbacked NEW: copy into the unpacked backup NEW what backups leave out on purpose
+# (the live excludes: mod jars, logs, cache, Distant Horizons...) from the current data/,
+# wherever the backup has nothing of its own in its place. Needs read_config.
+keep_unbacked() {
+    local new=$1 patterns pattern find_args=() path rel
+    IFS=',' read -ra patterns <<<"${excludes:-}"
+    for pattern in "${patterns[@]}"; do
+        # Temporary files are left out of backups, but are not worth keeping either.
+        [[ -n "$pattern" && "$pattern" != '*.tmp' ]] || continue
+        ((${#find_args[@]})) && find_args+=(-o)
+        find_args+=(-name "$pattern")
+    done
+    ((${#find_args[@]})) || return 0
+    while IFS= read -r -d '' path; do
+        rel=${path#"$data_dir"/}
+        [[ -e "$new/$rel" || -L "$new/$rel" ]] && continue
+        mkdir -p -- "$(dirname -- "$new/$rel")" && cp -a --reflink=auto -- "$path" "$new/$rel" || return 1
+    done < <(find "$data_dir" -mindepth 1 \( "${find_args[@]}" \) -prune -print0)
+}
+
+# restore_backup ARCHIVE NO_BACKUP START: back up the current state, put ARCHIVE back, and
+# start the server if it was running (or START). Returns 0 when done, 1 on failure, and 2
+# if the shutdown was cancelled during the warning (nothing changed).
+restore_backup() {
+    local archive=$1 no_backup=$2 start=$3 was_running=false rc
+    # Beside data/, on the same disk, so the swap is two quick renames.
+    local new_dir old_dir
+    new_dir="$(dirname -- "$data_dir")/.restore-new"
+    old_dir="$(dirname -- "$data_dir")/.restore-old"
+    if [[ -e "$old_dir" ]]; then
+        printf 'Error: %s is left from a restore that did not finish. If data/ looks right,\n' "$old_dir" >&2
+        printf 'delete it; if data/ is missing, it is the server folder from before: rename it to data.\n' >&2
+        return 1
+    fi
+    if running_id >/dev/null; then
+        was_running=true
+        [[ "$no_backup" == true ]] \
+            && printf 'It is running, so it is backed up anyway (--no-backup is only for a stopped server).\n'
+        printf 'Stopping %s, with a backup of how it is now, before restoring...\n' "$name"
+        shutdown down false false prerestore
+        rc=$?
+        if ((rc == 2)); then
+            printf 'Restore cancelled; nothing was changed.\n'
+            return 2
+        fi
+        if ((rc != 0)); then
+            printf 'Not restoring: the server did not stop cleanly with a backup. Nothing was restored.\n' >&2
+            return 1
+        fi
+    else
+        # Not running, but its containers may still be there (after a crash): stop them, so
+        # Docker's crash restart can't start it mid-restore and no live backup runs.
+        compose stop >/dev/null 2>&1
+        if [[ "$no_backup" == true ]]; then
+            printf 'No backup of how it is now (--no-backup).\n'
+        else
+            printf 'Backing up how %s is now, before restoring. ' "$name"
+            full_backup prerestore || {
+                printf 'Not restoring without that backup. Nothing was changed.\n' >&2
+                return 1
+            }
+        fi
+    fi
+
+    # Closing the window must not cut the restore short.
+    trap '' HUP
+    rm -rf -- "$new_dir"
+    trap 'rm -rf -- "$new_dir"; printf "\nRestore cancelled while unpacking; data/ was not changed.\n"; exit 130' INT TERM
+    mkdir -- "$new_dir" || return 1
+    printf 'Unpacking %s (%s)...\n' "$(basename -- "$archive")" "$(du -h -- "$archive" | cut -f1)"
+    if ! tar -xzf "$archive" -C "$new_dir"; then
+        rm -rf -- "$new_dir"
+        trap - INT TERM
+        printf 'Error: the backup could not be unpacked (is it damaged?). data/ was not changed.\n' >&2
+        return 1
+    fi
+    printf 'Keeping the mod jars and the other files backups leave out, from the current data/...\n'
+    if ! keep_unbacked "$new_dir"; then
+        rm -rf -- "$new_dir"
+        trap - INT TERM
+        printf 'Error: could not copy the current mods and other kept files. data/ was not changed.\n' >&2
+        return 1
+    fi
+    # The swap: two renames on the same disk, so quick; not to be interrupted between them.
+    trap '' INT TERM
+    if ! mv -- "$data_dir" "$old_dir"; then
+        rm -rf -- "$new_dir"
+        trap - INT TERM
+        printf 'Error: could not move data/ aside. data/ was not changed.\n' >&2
+        return 1
+    fi
+    if ! mv -- "$new_dir" "$data_dir"; then
+        mv -- "$old_dir" "$data_dir"
+        trap - INT TERM
+        printf 'Error: could not move the restored folder into place; data/ is as it was.\n' >&2
+        return 1
+    fi
+    trap - INT TERM
+    rm -rf -- "$old_dir"
+    printf 'Restored %s into %s.\n' "$(basename -- "$archive")" "$data_dir"
+    "$repo_root/docker/backup-hooks/prune.sh" "$backup_dir" 5 prerestore \
+        || printf 'Warning: pruning old pre-restore backups failed.\n' >&2
+
+    if [[ "$was_running" == true || "$start" == true ]]; then
+        printf 'Starting %s...\n' "$name"
+        compose up -d || return 1
+        printf 'Started in the background: ./docker.sh %s attach to watch it.\n' "$name"
+    else
+        printf 'Not started (it was stopped): ./docker.sh %s up when you want it.\n' "$name"
+    fi
     return 0
 }
 
@@ -489,6 +626,40 @@ case "$action" in
         compose exec -T -e BACKUP_KIND=manual backups backup now
         exit $?
         ;;
+    restore)
+        backup='' no_backup=false start=false
+        for opt in "$@"; do
+            case "$opt" in
+                --no-backup) no_backup=true ;;
+                --start) start=true ;;
+                -*) bad_option "$opt" ;;
+                *)
+                    [[ -z "$backup" ]] || bad_option "$opt"
+                    backup=$opt
+                    ;;
+            esac
+        done
+        if [[ -z "$backup" ]]; then
+            printf 'Error: say which backup: ./docker.sh %s restore <file in backups/>\n' "$name" >&2
+            printf '(./docker.sh %s status lists the newest of each kind.)\n' "$name" >&2
+            exit 2
+        fi
+        # Only this server's own backups, by file name.
+        if [[ ! "$backup" =~ ^"$name"-[0-9]{8}-[0-9]{6}-(auto|manual|shutdown|prerestore)\.tar\.gz$ ]]; then
+            printf 'Error: %s is not one of %s'"'"'s backups: give a file name from its backups/\n' "$backup" "$name" >&2
+            printf 'folder (%s-<date>-<time>-<kind>.tar.gz).\n' "$name" >&2
+            exit 2
+        fi
+        read_config
+        if [[ ! -f "$backup_dir/$backup" ]]; then
+            printf 'Error: no backup %s in %s.\n' "$backup" "$backup_dir" >&2
+            exit 1
+        fi
+        restore_backup "$backup_dir/$backup" "$no_backup" "$start"
+        rc=$?
+        ((rc == 2)) && rc=0
+        exit "$rc"
+        ;;
     logs)
         (($# == 0)) || bad_option "$1"
         compose logs -f --tail 100 --no-log-prefix mc
@@ -534,17 +705,17 @@ case "$action" in
             printf '%s: not running\n' "$name"
         fi
         shopt -s nullglob
-        for kind in auto manual shutdown; do
+        for kind in auto manual shutdown prerestore; do
             files=("$backup_dir"/*-"$kind".tar.gz)
             if ((${#files[@]} == 0)); then
-                printf '%-9s backups: none\n' "$kind"
+                printf '%-10s backups: none\n' "$kind"
                 continue
             fi
             # Parsing ls is safe here: the backup names are made by our own scripts and have
             # no spaces or newlines, and ls -t is the simplest way to get the newest.
             # shellcheck disable=SC2012
             newest=$(ls -t -- "${files[@]}" | head -n 1)
-            printf '%-9s backups: %2d, newest %s (%s)\n' "$kind" "${#files[@]}" \
+            printf '%-10s backups: %2d, newest %s (%s)\n' "$kind" "${#files[@]}" \
                 "$(basename -- "$newest")" "$(du -h -- "$newest" | cut -f1)"
         done
         ;;

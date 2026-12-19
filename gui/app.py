@@ -37,12 +37,20 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.error import URLError
+from urllib.parse import parse_qs, quote, urlsplit
+from urllib.request import Request, urlopen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_PORT = 8765
 POLL_SECONDS = 5
+# The check from the internet: run on its own every hour for a running server open to
+# the network, and when asked.
+OUTSIDE_SECONDS = 3600
+STATUS_SERVICE = "https://api.mcsrvstat.us/3/"
+PUBLIC_IP_SERVICE = "https://api.ipify.org"
+DNS_ENV = Path.home() / ".config" / "minecraft-servers" / "dns.env"
 # How often a live log with nothing new checks that the page is still open.
 PING_SECONDS = 15
 # An hour of graph points at one every POLL_SECONDS.
@@ -59,8 +67,10 @@ CONF_FIELDS = [
     "BIND_ADDRESS",
     "PROFILE_DIR",
 ]
-BACKUP_KINDS = ("auto", "manual", "shutdown")
-BACKUP_NAME = re.compile(r"-(\d{8}-\d{6})-(auto|manual|shutdown)\.tar\.gz$")
+BACKUP_KINDS = ("auto", "manual", "shutdown", "prerestore")
+BACKUP_NAME = re.compile(r"-(\d{8}-\d{6})-(auto|manual|shutdown|prerestore)\.tar\.gz$")
+# Live backups: made while the server runs, so without Distant Horizons' databases.
+LIVE_KINDS = ("auto", "manual")
 SERVER_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
 # Minecraft's own colour codes (section sign and one character).
@@ -165,7 +175,7 @@ def level_name(data: Path) -> str:
 
 
 def list_backups(folder: Path) -> dict[str, Any]:
-    """Per kind: how many, and the newest one's name, time and size."""
+    """Per kind: how many, and the newest one's name, time and size; and every file."""
     found: dict[str, list[tuple[str, Path]]] = {kind: [] for kind in BACKUP_KINDS}
     with contextlib.suppress(OSError):
         for path in folder.iterdir():
@@ -190,6 +200,24 @@ def list_backups(folder: Path) -> dict[str, Any]:
             "newest_size": sizes.get(newest[1]) if newest else None,
         }
     result["total_size"] = total
+    every = sorted(
+        ((stamp, kind, path) for kind, files in found.items() for stamp, path in files),
+        reverse=True,
+    )
+    result["files"] = []
+    for stamp, kind, path in every:
+        size = None
+        with contextlib.suppress(OSError):
+            size = path.stat().st_size
+        result["files"].append(
+            {
+                "name": path.name,
+                "kind": kind,
+                "time": datetime.strptime(stamp, "%Y%m%d-%H%M%S").isoformat(),
+                "size": size,
+                "live": kind in LIVE_KINDS,
+            }
+        )
     return result
 
 
@@ -711,6 +739,136 @@ class BusyError(Exception):
     """The server already has an action running."""
 
 
+# --------------------------------------------------------------------------- the outside check
+
+
+def dns_hostname(path: Path | None = None) -> str | None:
+    """DNS_HOSTNAME from the DNS updater's settings (read as text: the file holds secrets)."""
+    try:
+        text = (path or DNS_ENV).read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key.strip() == "DNS_HOSTNAME":
+            value = value.strip().strip("'\"")
+            if re.fullmatch(r"[A-Za-z0-9.-]+", value):
+                return value
+    return None
+
+
+def fetch(url: str, timeout: float = 20) -> str:
+    """GET a URL as text (a generic client name: nothing about this PC is sent)."""
+    request = Request(url, headers={"User-Agent": "minecraft-servers-page/1"})
+    with urlopen(request, timeout=timeout) as response:  # the URLs are this file's constants
+        return response.read(1 << 20).decode("utf-8", "replace")
+
+
+def public_ip() -> str | None:
+    with contextlib.suppress(URLError, OSError, ValueError):
+        ip = fetch(PUBLIC_IP_SERVICE, 15).strip()
+        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", ip):
+            return ip
+    return None
+
+
+def resolve(host: str) -> list[str]:
+    with contextlib.suppress(OSError):
+        return sorted({str(a[4][0]) for a in socket.getaddrinfo(host, None, socket.AF_INET)})
+    return []
+
+
+def check_outside(port: int) -> dict[str, Any]:
+    """Ask a public status service (from the internet) whether the server answers there.
+
+    The address tested is the DNS updater's name if there is one, else the public IP.
+    """
+    result: dict[str, Any] = {"checked": time.time(), "port": port}
+    ip = public_ip()
+    host = dns_hostname()
+    result["public_ip"] = ip
+    result["hostname"] = host
+    if host:
+        result["dns_ips"] = resolve(host)
+        result["dns_mismatch"] = bool(ip and result["dns_ips"] and ip not in result["dns_ips"])
+        result["dns_missing"] = not result["dns_ips"]
+    target = host or ip
+    if not target:
+        result["error"] = "Could not find this network's public IP (is the internet down?)."
+        return result
+    result["address"] = f"{target}:{port}"
+    try:
+        reply = json.loads(fetch(STATUS_SERVICE + quote(result["address"], safe=":")))
+    except (URLError, OSError, ValueError) as error:
+        result["error"] = f"The status service could not be asked: {error}"
+        return result
+    result["online"] = bool(reply.get("online"))
+    players = reply.get("players") or {}
+    result["version"] = reply.get("version")
+    result["players"] = players.get("online")
+    result["max_players"] = players.get("max")
+    debug = reply.get("debug") or {}
+    if debug.get("cachehit") and debug.get("cachetime"):
+        # The service keeps a result a few minutes: say when it was really measured.
+        result["measured"] = debug["cachetime"]
+    return result
+
+
+class Outside:
+    """The last check from the internet per server, and the checks running now."""
+
+    def __init__(self) -> None:
+        self.results: dict[str, dict[str, Any]] = {}
+        self.running: set[str] = set()
+        self.lock = threading.Lock()
+
+    def start(self, name: str, port: int) -> bool:
+        with self.lock:
+            if name in self.running:
+                return False
+            self.running.add(name)
+        threading.Thread(target=self._run, args=(name, port), daemon=True).start()
+        return True
+
+    def _run(self, name: str, port: int) -> None:
+        try:
+            result = check_outside(port)
+        except Exception as error:  # shown on the page instead of the result
+            result = {"checked": time.time(), "port": port, "error": str(error)}
+        with self.lock:
+            self.results[name] = result
+            self.running.discard(name)
+
+    def view(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            return {"checking": name in self.running, "last": self.results.get(name)}
+
+    def due(self, name: str) -> bool:
+        with self.lock:
+            last = self.results.get(name)
+            return name not in self.running and (
+                last is None or time.time() - last["checked"] >= OUTSIDE_SECONDS
+            )
+
+
+def is_public(status: dict[str, Any]) -> bool:
+    """Listening on the network (not just this PC)."""
+    return status.get("bind_address") not in ("127.0.0.1", "localhost", "::1")
+
+
+def outside_loop(app: App) -> None:
+    """Every few minutes: check from the internet any running public server not checked
+    within the hour."""
+    while True:
+        time.sleep(60)
+        for status in app.collector.snapshot()["servers"]:
+            if status["state"] in ("running", "unhealthy") and is_public(status):
+                with contextlib.suppress(TypeError, ValueError):
+                    port = int(status["game_port"])
+                    if app.outside.due(status["name"]):
+                        app.outside.start(status["name"], port)
+
+
 ACTIONS = {
     # action: (title, docker.sh arguments after the name)
     "start": ("Start", ["up", "-d"]),
@@ -753,6 +911,7 @@ class App:
         self.port = port
         self.collector = Collector(repo_root)
         self.jobs = Jobs(repo_root / "docker.sh", self.collector.refresh_soon)
+        self.outside = Outside()
         self.allowed_hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
         # The live logs being watched (docker.sh logs): stopped with the page.
         self.log_processes: set[subprocess.Popen] = set()
@@ -840,7 +999,11 @@ class Handler(BaseHTTPRequestHandler):
         elif parts[0] == "static" and len(parts) == 2:
             self.send_file(STATIC_DIR / parts[1])
         elif parts == ["api", "state"]:
-            self.send_json({**self.app.collector.snapshot(), "jobs": self.app.jobs.recent()})
+            snapshot = self.app.collector.snapshot()
+            for status in snapshot["servers"]:
+                status["outside"] = self.app.outside.view(status["name"])
+                status["public"] = is_public(status)
+            self.send_json({**snapshot, "jobs": self.app.jobs.recent()})
         elif parts[:2] == ["api", "history"] and len(parts) == 3:
             history = self.app.collector.history(parts[2])
             if history is None:
@@ -951,10 +1114,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_body()
         if parts[:2] == ["api", "action"] and len(parts) == 3:
             if self.server_or_404(parts[2]):
-                self.do_action(parts[2], str(body.get("action", "")))
+                self.do_action(parts[2], str(body.get("action", "")), body)
         elif parts[:2] == ["api", "command"] and len(parts) == 3:
             if self.server_or_404(parts[2]):
                 self.do_command(parts[2], str(body.get("command", "")))
+        elif parts[:2] == ["api", "outside"] and len(parts) == 3:
+            if self.server_or_404(parts[2]):
+                self.do_outside(parts[2])
         elif parts[:2] == ["api", "cancel"] and len(parts) == 3:
             self.send_json({"cancelled": self.app.jobs.cancel(parts[2])})
         elif parts == ["api", "new"]:
@@ -974,7 +1140,38 @@ class Handler(BaseHTTPRequestHandler):
         self.app.collector.refresh_soon()
         self.send_json(job.view())
 
-    def do_action(self, name: str, action: str) -> None:
+    def do_outside(self, name: str) -> None:
+        status = next(
+            (s for s in self.app.collector.snapshot()["servers"] if s["name"] == name), {}
+        )
+        if not is_public(status):
+            self.error(HTTPStatus.BAD_REQUEST, f"{name} only listens on this PC (BIND_ADDRESS).")
+            return
+        try:
+            port = int(status.get("game_port") or "")
+        except ValueError:
+            self.error(HTTPStatus.BAD_REQUEST, f"{name} has no GAME_PORT.")
+            return
+        self.app.outside.start(name, port)
+        self.send_json(self.app.outside.view(name))
+
+    def do_restore(self, name: str, body: dict[str, Any]) -> None:
+        backup = str(body.get("backup", ""))
+        backups = list_backups(self.app.repo_root / "docker" / "servers" / name / "backups")
+        if backup not in {f["name"] for f in backups["files"]}:
+            self.error(HTTPStatus.BAD_REQUEST, f"No backup {backup!r} for {name}.")
+            return
+        args = [name, "restore", backup]
+        if body.get("no_backup") is True:
+            args.append("--no-backup")
+        if body.get("start") is True:
+            args.append("--start")
+        self.start_job(name, f"Restore {backup}", args)
+
+    def do_action(self, name: str, action: str, body: dict[str, Any] | None = None) -> None:
+        if action == "restore":
+            self.do_restore(name, body or {})
+            return
         if action not in ACTIONS:
             self.error(HTTPStatus.BAD_REQUEST, f"Unknown action: {action}")
             return
@@ -1049,6 +1246,7 @@ def main() -> int:
         return 1
     httpd.daemon_threads = True
     threading.Thread(target=app.collector.loop, daemon=True).start()
+    threading.Thread(target=outside_loop, args=(app,), daemon=True).start()
     print(f"Server page: http://localhost:{args.port}  (Ctrl+C to stop the page)", flush=True)
     try:
         httpd.serve_forever()

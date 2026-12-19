@@ -122,6 +122,7 @@ Everything goes through `docker.sh` in the repo root: `./docker.sh <name> <comma
 | Restart | `./docker.sh emily-server restart`: shut down with a backup, then start in the background |
 | Check on it | `./docker.sh emily-server status`: running or not, players, latest backups |
 | Update mods and configs | `./docker.sh emily-server sync --dry-run`, then `sync` (only while it is stopped) |
+| Put a backup back | `./docker.sh emily-server restore emily-server-20261115-194927-shutdown.tar.gz` (see below) |
 
 Options: `up --no-restart` (don't restart after a crash), `down --now` (skip the
 warning), `down --no-backup`.
@@ -135,9 +136,20 @@ of each kind:
 - `…-auto.tar.gz`: live, every 24h of uptime (without Distant Horizons)
 - `…-manual.tar.gz`: live, from `backup` (without Distant Horizons)
 - `…-shutdown.tar.gz`: full, made while the server is off after a shutdown
+- `…-prerestore.tar.gz`: full, made by `restore` just before it (the newest 5 are kept)
 
 Players see backup start/finish/failure messages in chat. A crash never triggers a
-backup.
+backup. No backup has the mod jars, logs or cache.
+
+`restore BACKUP` puts one of these back (give the file name). A running server is
+stopped first (players get the 10-second warning) and backed up as it is now, then
+started again. A stopped one is backed up too unless you add `--no-backup`, and stays
+stopped unless you add `--start`. `data/` then becomes exactly what the backup holds:
+anything made since is gone. The mod jars, logs and cache stay as they are now, and so
+does Distant Horizons' database for a live backup (it isn't in one), so the far terrain
+may show newer land until players go near it. The backup is unpacked beside `data/`
+first, so a damaged one changes nothing. Putting the `-prerestore` backup back undoes a
+restore.
 
 ### The server page
 
@@ -155,6 +167,15 @@ any action already running, alone.
   sync mods (shows the plan, then asks before applying it) and new server (pick an
   instance from the launchers). Each one runs `docker.sh`, exactly as on the command
   line, and shows its output live; a shutdown's 10-second warning can be cancelled.
+- **Restore…** (on a server's page): pick any backup and put it back, as `restore`
+  above. For a stopped server: back up first or not, and start it after or not.
+- **From the internet:** for a server open to the network (`BIND_ADDRESS=0.0.0.0`),
+  whether players can reach it from outside. It asks
+  [mcsrvstat.us](https://mcsrvstat.us), a public status service, to connect to the DNS
+  name from the DNS updater (`DNS_HOSTNAME` in `~/.config/minecraft-servers/dns.env`),
+  or to the public IP if there is none, and warns if that name doesn't point to this
+  network's public IP. On a click, and every hour while the server runs and the page is
+  open; that sends the address and port to mcsrvstat.us.
 
 It only listens on this PC (127.0.0.1) and has no login, so nothing else on your
 network can open it.
@@ -221,7 +242,8 @@ Run these after changing any of the scripts:
 tests/run.sh          # fast: backup pruning and hooks, docker.sh checks, the secrets filter,
                       # sync-mods, new-server and the server page (seconds)
 tests/run.sh --e2e    # also runs a throwaway copy of emily-server through up, backup,
-                      # restart, down and crashes (a few minutes; emily-server must be stopped)
+                      # restart, restore, down and crashes (a few minutes; emily-server
+                      # must be stopped)
 ```
 
 None of them touch the real servers or their backups.

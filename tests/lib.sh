@@ -40,11 +40,17 @@ contains() {
     printf '        expected to contain: %s\n        got: %s\n' "$2" "$1"
     return 1
 }
+# not_contains TEXT PART: true if TEXT does not contain PART.
+not_contains() {
+    [[ "$1" != *"$2"* ]] && return 0
+    printf '        expected not to contain: %s\n' "$2"
+    return 1
+}
 
 copy_tooling() {
     mkdir -p -- "$1/docker" || return 1
     cp -- "$repo_root/docker.sh" "$1/" || return 1
-    cp -r -- "$repo_root/docker/compose.yaml" "$repo_root/docker/console.py" \
+    cp -R -- "$repo_root/docker/compose.yaml" "$repo_root/docker/console.py" \
         "$repo_root/docker/backup-hooks" "$1/docker/"
 }
 

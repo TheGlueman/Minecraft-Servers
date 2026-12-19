@@ -4,7 +4,7 @@
 # Runs a throwaway copy of emily-server, called e2e-test, on ports 25596/25597, from a copy
 # of the repo's Docker tooling in tests/work/ (ignored by git). The copy is a btrfs reflink,
 # so it is instant and takes no extra space until it changes. The real emily-server is
-# only read, and only while it is stopped. Checks: up, console, live backup, restart, down
+# only read, and only while it is stopped. Checks: up, console, live backup, restart, restore, down
 # (with and without players' warning), a crash with and without Docker's auto-restart.
 # Everything is removed at the end, including e2e-test's RCON password file.
 set -uo pipefail
@@ -18,7 +18,7 @@ backups="$server/backups"
 rcon_env="$HOME/.config/minecraft-servers/$name-rcon.env"
 log="$tmp/e2e.log"
 
-if docker compose -p emily-server ps -q 2>/dev/null | grep -q .; then
+if grep -q . < <(docker compose -p emily-server ps -q 2>/dev/null); then
     printf 'emily-server is running: stop it first (its world is copied for this test).\n' >&2
     exit 1
 fi
@@ -61,7 +61,7 @@ count() { find "$backups" -name "*-$1.tar.gz" 2>/dev/null | wc -l; }
 wait_up() {
     local i
     for ((i = 0; i < 90; i++)); do
-        "$work/docker.sh" "$name" console list 2>/dev/null | grep -q 'There are' && return 0
+        grep -q 'There are' < <("$work/docker.sh" "$name" console list 2>/dev/null) && return 0
         sleep 2
     done
     return 1
@@ -101,6 +101,18 @@ check "restart makes a -shutdown backup" eq "$(count shutdown)" 1
 shutdown_backup=$(find "$backups" -name '*-shutdown.tar.gz')
 check "the shutdown backup includes Distant Horizons" grep -q 'DistantHorizons.sqlite' <<<"$(tar -tzf "$shutdown_backup")"
 check "the server is back after restart" wait_up
+
+# restore while running: stop, back up as it is now, put the live backup back, start again.
+manual_backup=$(find "$backups" -name '*-manual.tar.gz' | head -1)
+echo made-after-the-backup >"$server/data/e2e-marker.txt"
+ds restore "$(basename "$manual_backup")"
+check "restore while running succeeds" eq "$rc" 0
+check "restore: backs up first (-prerestore)" eq "$(count prerestore)" 1
+check "...with the newer state in it" grep -q 'e2e-marker.txt' <<<"$(tar -tzf "$(find "$backups" -name '*-prerestore.tar.gz')")"
+check "restore: files made since the backup are gone" test ! -e "$server/data/e2e-marker.txt"
+check "restore: mod jars kept" test -n "$(find "$server/data/mods" -name '*.jar' -print -quit)"
+check "restore: Distant Horizons kept" test -n "$(find "$server/data" -name 'DistantHorizons.sqlite*' -print -quit)"
+check "restore: started again" wait_up
 
 ds down
 check "down succeeds" eq "$rc" 0

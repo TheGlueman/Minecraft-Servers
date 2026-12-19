@@ -29,6 +29,8 @@
 !/docker/servers/*/data/whitelist.json
 !/docker/servers/*/data/ops.json
 /docker/servers/*/backups/
+# Left by ./docker.sh restore while it unpacks and swaps.
+/docker/servers/*/.restore-*/
 
 # Never commit generated files anywhere, even inside allowed folders
 # (some mods, e.g. CustomSpawner, write logs into config/).

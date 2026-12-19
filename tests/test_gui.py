@@ -218,6 +218,24 @@ class TestParsing(unittest.TestCase):
             found["auto"], {"count": 0, "newest": None, "newest_time": None, "newest_size": None}
         )
         self.assertEqual(found["total_size"], 35)
+        # Every backup, newest first, live ones marked (they have no Distant Horizons data).
+        self.assertEqual(
+            [(f["name"], f["live"], f["size"]) for f in found["files"]],
+            [
+                ("s-20261103-010000-manual.tar.gz", True, 5),
+                ("s-20261102-010000-shutdown.tar.gz", False, 20),
+                ("s-20261101-010000-shutdown.tar.gz", False, 10),
+            ],
+        )
+
+    def test_dns_hostname(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / "dns.env"
+            env.write_text("DNS_UPDATE_URL=https://x/?secret\nDNS_HOSTNAME='play.example.org'\n")
+            self.assertEqual(gui.dns_hostname(env), "play.example.org")
+            env.write_text("DNS_HOSTNAME=$(rm -rf ~)\n")
+            self.assertIsNone(gui.dns_hostname(env))
+            self.assertIsNone(gui.dns_hostname(Path(tmp) / "missing.env"))
 
     def test_conf_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,6 +265,77 @@ class TestCollector(unittest.TestCase):
             self.assertEqual(collector.servers["test-one"].conf["MC_VERSION"], "26.3")
         finally:
             repo.cleanup()
+
+
+class TestOutside(unittest.TestCase):
+    """The check from the internet, with the web services and DNS faked."""
+
+    def setUp(self) -> None:
+        self.saved = {n: getattr(gui, n) for n in ("fetch", "resolve", "dns_hostname")}
+        self.asked: list[str] = []
+        self.reply: dict[str, Any] = {
+            "online": True,
+            "version": "1.7.10",
+            "players": {"online": 2, "max": 20},
+        }
+        self.dns = ["203.0.113.5"]
+
+        def fetch(url: str, timeout: float = 20) -> str:
+            self.asked.append(url)
+            if url == gui.PUBLIC_IP_SERVICE:
+                return "203.0.113.5\n"
+            return json.dumps(self.reply)
+
+        gui.fetch = fetch
+        gui.resolve = lambda host: self.dns
+        gui.dns_hostname = lambda path=None: "play.example.org"
+
+    def tearDown(self) -> None:
+        for name, value in self.saved.items():
+            setattr(gui, name, value)
+
+    def test_reachable(self) -> None:
+        result = gui.check_outside(25565)
+        self.assertEqual(self.asked[-1], gui.STATUS_SERVICE + "play.example.org:25565")
+        self.assertTrue(result["online"])
+        self.assertEqual(
+            (result["version"], result["players"], result["max_players"]), ("1.7.10", 2, 20)
+        )
+        self.assertFalse(result["dns_mismatch"])
+
+    def test_not_reachable_and_dns_behind(self) -> None:
+        self.reply = {"online": False, "debug": {"cachehit": True, "cachetime": 1000}}
+        self.dns = ["198.51.100.1"]
+        result = gui.check_outside(25565)
+        self.assertFalse(result["online"])
+        self.assertTrue(result["dns_mismatch"])
+        self.assertEqual(result["measured"], 1000)
+
+    def test_no_dns_name_tests_the_public_ip(self) -> None:
+        gui.dns_hostname = lambda path=None: None
+        result = gui.check_outside(25566)
+        self.assertEqual(result["address"], "203.0.113.5:25566")
+        self.assertNotIn("dns_mismatch", result)
+
+    def test_service_down(self) -> None:
+        def broken(url: str, timeout: float = 20) -> str:
+            raise OSError("no route")
+
+        gui.fetch = broken
+        result = gui.check_outside(25565)
+        self.assertIn("could not be asked", result["error"])
+        gui.dns_hostname = lambda path=None: None
+        self.assertIn("public IP", gui.check_outside(25565)["error"])
+
+    def test_due_once_an_hour(self) -> None:
+        outside = gui.Outside()
+        self.assertTrue(outside.due("a"))
+        self.assertTrue(outside.start("a", 25565))
+        wait_for(lambda: not outside.view("a")["checking"])
+        self.assertTrue(outside.view("a")["last"]["online"])
+        self.assertFalse(outside.due("a"))
+        outside.results["a"]["checked"] -= gui.OUTSIDE_SECONDS
+        self.assertTrue(outside.due("a"))
 
 
 class TestRcon(unittest.TestCase):
@@ -493,6 +582,54 @@ class TestWeb(unittest.TestCase):
         _, view = self.request("GET", f"/api/job/{job['id']}")
         self.assertEqual(view["lines"], ["args: test-one up -d"])
         self.assertEqual(view["returncode"], 0)
+
+    def test_restore(self) -> None:
+        backups = self.repo.root / "docker" / "servers" / "test-one" / "backups"
+        (backups / "test-one-20261101-010000-shutdown.tar.gz").write_bytes(b"x")
+        status, job = self.request(
+            "POST",
+            "/api/action/test-one",
+            {
+                "action": "restore",
+                "backup": "test-one-20261101-010000-shutdown.tar.gz",
+                "start": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        wait_for(lambda: self.request("GET", f"/api/job/{job['id']}")[1]["done"])
+        _, view = self.request("GET", f"/api/job/{job['id']}")
+        self.assertEqual(
+            view["lines"],
+            ["args: test-one restore test-one-20261101-010000-shutdown.tar.gz --start"],
+        )
+        status, job = self.request(
+            "POST",
+            "/api/action/test-one",
+            {
+                "action": "restore",
+                "backup": "test-one-20261101-010000-shutdown.tar.gz",
+                "no_backup": True,
+            },
+        )
+        wait_for(lambda: self.request("GET", f"/api/job/{job['id']}")[1]["done"])
+        self.assertEqual(
+            self.request("GET", f"/api/job/{job['id']}")[1]["lines"],
+            ["args: test-one restore test-one-20261101-010000-shutdown.tar.gz --no-backup"],
+        )
+        # Only a backup that is there, by its exact name.
+        for bad in ["test-one-20261102-010000-shutdown.tar.gz", "../x.tar.gz", "--start", ""]:
+            status, _ = self.request(
+                "POST", "/api/action/test-one", {"action": "restore", "backup": bad}
+            )
+            self.assertEqual(status, 400, bad)
+
+    def test_outside_only_for_public_servers(self) -> None:
+        self.app.collector.collect()
+        _, state = self.request("GET", "/api/state")
+        server = state["servers"][0]
+        self.assertFalse(server["public"])
+        self.assertEqual(server["outside"], {"checking": False, "last": None})
+        self.assertEqual(self.request("POST", "/api/outside/test-one")[0], 400)
 
     def test_bad_requests(self) -> None:
         self.assertEqual(

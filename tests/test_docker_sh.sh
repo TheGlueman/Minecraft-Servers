@@ -61,7 +61,9 @@ ds selftest-t1 explode
 check "unknown command: exit 2" eq "$rc" 2
 
 for opt in "up --bogus" "restart --no-backup" "down --later" "logs x" "attach x" \
-    "status x" "backup x" "sync --apply"; do
+    "status x" "backup x" "sync --apply" "restore" "restore --later" \
+    "restore ../x.tar.gz" "restore other-20260101-000000-auto.tar.gz" \
+    "restore selftest-t1-20260101-000000-weekly.tar.gz" "restore backups/selftest-t1-20260101-000000-auto.tar.gz"; do
     # Unquoted on purpose: "$opt" holds the command and its option, to be split.
     # shellcheck disable=SC2086
     ds selftest-t1 $opt
@@ -142,7 +144,63 @@ if [[ -n "$real_docker" ]] && "$real_docker" compose version >/dev/null 2>&1; th
     ds selftest-t1 status
     check "real docker: compose.yaml renders and status works" eq "$rc" 0
     check "real docker: not running" contains "$out" "selftest-t1: not running"
-    check "real docker: lists the backup kinds" contains "$out" "shutdown  backups: none"
+    check "real docker: lists the backup kinds" contains "$out" "shutdown   backups: none"
+    check "real docker: lists pre-restore backups" contains "$out" "prerestore backups: none"
+
+    # restore, on the stopped (never started) selftest-t1: data/ becomes the backup, except
+    # what backups leave out (jars, logs...), which stays.
+    data="$repo/docker/servers/selftest-t1/data"
+    backups="$repo/docker/servers/selftest-t1/backups"
+    mkdir -p "$data/world/region" "$data/mods" "$data/logs" "$tmp/old/world" "$tmp/old/mods"
+    echo now >"$data/world/level.dat"
+    echo new-chunks >"$data/world/region/r.0.0.mca"
+    echo jar >"$data/mods/a.jar"
+    echo log >"$data/logs/latest.log"
+    echo dh-now >"$data/DistantHorizons.sqlite"
+    echo old-world >"$tmp/old/world/level.dat"
+    echo old-config >"$tmp/old/mods/a.cfg"
+    old=selftest-t1-20260101-000000-auto.tar.gz
+    tar -czf "$backups/$old" -C "$tmp/old" .
+    ds selftest-t1 restore selftest-t1-20260101-000000-manual.tar.gz
+    check "restore: missing backup, exit 1" eq "$rc:$(contains "$out" "no backup" && echo y)" "1:y"
+    ds selftest-t1 restore "$old"
+    check "restore: done (exit 0)" eq "$rc" 0
+    check "restore: world from the backup" eq "$(cat "$data/world/level.dat")" old-world
+    check "restore: files made since are gone" test ! -e "$data/world/region"
+    check "restore: backed-up configs come back" test -f "$data/mods/a.cfg"
+    check "restore: mod jars kept from now" eq "$(cat "$data/mods/a.jar")" jar
+    check "restore: logs kept from now" test -f "$data/logs/latest.log"
+    check "restore: Distant Horizons kept (not in a live backup)" eq "$(cat "$data/DistantHorizons.sqlite")" dh-now
+    check "restore: no temporary folders left" eq "$(find "$repo/docker/servers/selftest-t1" -maxdepth 1 -name '.restore-*' | wc -l)" 0
+    check "restore: not started (it was stopped)" contains "$out" "Not started"
+    prerestore=$(find "$backups" -name '*-prerestore.tar.gz' | head -1)
+    check "restore: backed up how it was first" test -n "$prerestore"
+    check "...a full backup (Distant Horizons in it)" contains "$(tar -tzf "$prerestore")" "./DistantHorizons.sqlite"
+    check "...with the newer world in it" contains "$(tar -tzf "$prerestore")" "./world/region/r.0.0.mca"
+    check "...but no jars" not_contains "$(tar -tzf "$prerestore")" ".jar"
+    # Putting the pre-restore backup back undoes the restore.
+    ds selftest-t1 restore "$(basename "$prerestore")" --no-backup
+    check "undo: exit 0" eq "$rc" 0
+    check "undo: no backup with --no-backup" eq "$(find "$backups" -name '*-prerestore.tar.gz' | wc -l)" 1
+    check "undo: the newer world is back" eq "$(cat "$data/world/region/r.0.0.mca")" new-chunks
+    # A damaged backup changes nothing.
+    head -c "$(($(stat -c %s "$backups/$old") / 2))" "$backups/$old" >"$backups/selftest-t1-20260102-000000-manual.tar.gz"
+    ds selftest-t1 restore selftest-t1-20260102-000000-manual.tar.gz --no-backup
+    check "damaged backup: exit 1, says so" eq "$rc:$(contains "$out" "could not be unpacked" && echo y)" "1:y"
+    check "damaged backup: data/ unchanged" eq "$(cat "$data/world/region/r.0.0.mca")" new-chunks
+    check "damaged backup: no temporary folders left" eq "$(find "$repo/docker/servers/selftest-t1" -maxdepth 1 -name '.restore-*' | wc -l)" 0
+    # Left from a restore that was cut short: stop and explain.
+    mkdir "$repo/docker/servers/selftest-t1/.restore-old"
+    ds selftest-t1 restore "$old" --no-backup
+    check "leftover .restore-old: exit 1, explains" eq "$rc:$(contains "$out" "did not finish" && echo y)" "1:y"
+    rmdir "$repo/docker/servers/selftest-t1/.restore-old"
+    # Only 5 pre-restore backups are kept.
+    for i in 1 2 3 4 5 6; do
+        touch -d "2026-01-0$i" "$backups/selftest-t1-2026010$i-000000-prerestore.tar.gz"
+    done
+    ds selftest-t1 restore "$old"
+    check "restore: keeps the newest 5 pre-restore backups" eq "$(find "$backups" -name '*-prerestore.tar.gz' | wc -l)" 5
+
     # Render compose.yaml as docker.sh would, with BIND_ADDRESS set, and check what it made.
     rendered=$(HOME="$tmp/home" SERVER_NAME=selftest-t1 JAVA_IMAGE=img MC_VERSION=26.3 \
         JAR_FILE=server.jar RAM_ALLOCATION=2G SERVER_PORT=25565 GAME_PORT=25590 RCON_PORT=25591 \

@@ -609,6 +609,70 @@ dialog label.check {
   text-align: left;
 }
 
+/* ---------------------------------------------------------------- restore */
+
+dialog#restore-dialog {
+  width: min(600px, calc(100vw - 32px));
+}
+
+.backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 45vh;
+  overflow-y: auto;
+  margin-top: 12px;
+}
+
+dialog .backup-list label {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+dialog .backup-list label:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.backup-list input {
+  margin-top: 3px;
+}
+
+.backup-list small {
+  display: block;
+}
+
+.warn-text {
+  color: var(--warn);
+}
+
+.bad-text {
+  color: var(--bad);
+}
+
+.ok-text {
+  color: var(--ok);
+}
+
+/* ---------------------------------------------------------------- outside check */
+
+.outside {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.outside p {
+  margin: 0;
+}
+
 @media (max-width: 640px) {
   .top {
     flex-wrap: wrap;
