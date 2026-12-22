@@ -2,3 +2,6 @@
 # keep their values). The filter is set up by scripts/secret-filter.sh --install, which
 # docker.sh runs; see that script.
 server.properties filter=server-secrets
+# Leaves out the date that Java writes at the top of these files at every start, so a server
+# that only ran is not a change (set up by the same script).
+/docker/servers/*/data/config/**/*.properties filter=java-date

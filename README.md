@@ -285,16 +285,18 @@ None of them touch the real servers or their backups.
 Only small text files you edit by hand: the scripts, each server's
 `server.conf`, `server.properties`, `config/`, `mods.txt`, `eula.txt`,
 `whitelist.json` and `ops.json`. Worlds, backups, logs, crash reports, jars and
-libraries are ignored; `.gitignore` lists what is allowed rather than what is
-excluded, so nothing large gets added by accident.
+libraries are ignored, and so are the `_hbm*.json` examples HBM rewrites at every start;
+`.gitignore` lists what is allowed rather than what is excluded, so nothing large gets
+added by accident.
 
 Every `server.properties` is stored with its passwords and secrets blank
 (`rcon.password`, `management-server-secret`,
 `management-server-tls-keystore-password`); the files on disk keep their values. A git
-filter does this (see `.gitattributes` and `scripts/secret-filter.sh`). `docker.sh` sets
-it up on its first run; in a fresh clone you can also run
-`scripts/secret-filter.sh --install`. Until then, pre-commit refuses to commit a
-`server.properties` that still has a secret in it.
+filter does this. So that a server that only ran is not a change, it also sorts the
+lines and leaves out the date Java writes at every start (see `.gitattributes` and
+`scripts/secret-filter.sh`). `docker.sh` sets it up on its first run; in a fresh clone
+you can also run `scripts/secret-filter.sh --install`. Until then, pre-commit refuses to
+commit a `server.properties` that still has a secret in it.
 
 `mods.txt` records which mod files a server has, so mod updates show up in the
 history. `sync-mods.py` rewrites it after every sync.

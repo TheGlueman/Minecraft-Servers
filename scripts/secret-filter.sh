@@ -3,8 +3,9 @@
 # stay tracked.
 #
 #   secret-filter.sh             the git "clean" filter: copies stdin to stdout with each
-#                                secret's value blanked (key=)
-#   secret-filter.sh --install   set up that filter in this repo's .git/config (docker.sh
+#                                secret's value blanked (key=), sorted and without the
+#                                date line (see below)
+#   secret-filter.sh --install   set up the filters in this repo's .git/config (docker.sh
 #                                does this on every run; run it by hand after cloning)
 #   secret-filter.sh --check     fail if a staged server.properties still has a secret
 #                                (a pre-commit hook, for a clone without the filter)
@@ -18,6 +19,11 @@
 # changes unstaged: a server.properties with unstaged changes comes back with its secrets
 # blank. Docker refills rcon.password at the next start; a secret you set by hand would
 # have to be set again.
+#
+# A server that only ran must not be a change to git either. At every start Java writes a new
+# date at the top of its .properties files, and Java 8 (the HBM server) also swaps some lines
+# of server.properties. So the filter drops the date and sorts the lines, and a second filter
+# (java-date) drops the date from the .properties files in config/.
 set -uo pipefail
 
 # The keys whose values never go into git, as an extended regex.
@@ -25,13 +31,18 @@ keys='rcon\.password|management-server-secret|management-server-tls-keystore-pas
 filter_name=server-secrets
 # key=value, key:value or "key value" (all valid in .properties files) become key= etc.
 blank="s/^([[:space:]]*($keys)([[:space:]]*[=:]|[[:space:]]))[[:space:]]*.*/\\1/"
+# The date line, like "#Sat Dec 19 17:17:04 GMT 2026".
+date_line='/^#[A-Z][a-z]{2} [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} .*[0-9]{4}[[:space:]]*$/d'
 # The filter as git runs it (from the top of the work tree). It is a plain sed, not this
 # script, so it also works on commits from before this script existed.
-clean="sed -E '$blank'"
+# sed comes last: whatever happens to sort, no secret gets past it.
+clean="LC_ALL=C sort | sed -E -e '$blank' -e '$date_line'"
+date_filter_name=java-date
+date_clean="sed -E '$date_line'"
 
 case "${1:-}" in
     "")
-        exec sed -E "$blank"
+        LC_ALL=C sort | sed -E -e "$blank" -e "$date_line"
         ;;
     --install)
         # -P: the real path, as git reports it, even if you came in through a symlink.
@@ -51,6 +62,10 @@ case "${1:-}" in
         # out changes nothing: the stored copy, with its blanks, is written as it is.
         if [[ "$(git -C "$repo" config --local "filter.$filter_name.smudge")" != cat ]]; then
             git -C "$repo" config --local "filter.$filter_name.smudge" cat || exit 1
+        fi
+        # Not required: without it, git only stores the date as well.
+        if [[ "$(git -C "$repo" config --local "filter.$date_filter_name.clean")" != "$date_clean" ]]; then
+            git -C "$repo" config --local "filter.$date_filter_name.clean" "$date_clean" || exit 1
         fi
         ;;
     --check)

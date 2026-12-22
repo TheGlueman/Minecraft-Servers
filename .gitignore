@@ -28,6 +28,9 @@
 !/docker/servers/*/data/eula.txt
 !/docker/servers/*/data/whitelist.json
 !/docker/servers/*/data/ops.json
+# HBM's own example files, which it writes again in another order at every start. It only
+# reads the ones renamed without the underscore, and those are tracked.
+/docker/servers/*/data/config/hbm*/_hbm*.json
 /docker/servers/*/backups/
 # Left by ./docker.sh restore while it unpacks and swaps.
 /docker/servers/*/.restore-*/

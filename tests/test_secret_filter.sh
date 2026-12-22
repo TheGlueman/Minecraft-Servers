@@ -12,12 +12,12 @@ rcon.port=25575
 management-server-secret=s3cret
 management-server-tls-keystore-password=pw
 level-name=world'
-blanked='motd=A server
-rcon.password=
-rcon.port=25575
+blanked='level-name=world
 management-server-secret=
 management-server-tls-keystore-password=
-level-name=world'
+motd=A server
+rcon.password=
+rcon.port=25575'
 
 # new_repo DIR: a git repo in DIR with a copy of the script and the .gitattributes.
 new_repo() {
@@ -26,12 +26,16 @@ new_repo() {
         && cp -- "$repo_root/.gitattributes" "$1/"
 }
 
-check "blanks the secrets, keeps the rest" eq "$("$repo_root/scripts/secret-filter.sh" <<<"$props")" "$blanked"
+check "blanks the secrets, keeps the rest, sorted" eq "$("$repo_root/scripts/secret-filter.sh" <<<"$props")" "$blanked"
 check "leaves keys that only start like a secret" \
     eq "$("$repo_root/scripts/secret-filter.sh" <<<'rcon.password.old=x')" 'rcon.password.old=x'
 check "blanks key:value and 'key value' too" \
     eq "$("$repo_root/scripts/secret-filter.sh" <<<$'rcon.password: a\nrcon.password b\n rcon.password = c')" \
-    $'rcon.password:\nrcon.password \n rcon.password ='
+    $' rcon.password =\nrcon.password \nrcon.password:'
+
+check "leaves out the date line, keeps other comments" \
+    eq "$("$repo_root/scripts/secret-filter.sh" <<<$'#Minecraft server properties\n#Sat Dec 19 17:17:04 GMT 2026\n#Fri Jul 31 19:19:03 GMT+01:00 2026\n#Sat is fun in 2026\na=b')" \
+    $'#Minecraft server properties\n#Sat is fun in 2026\na=b'
 
 repo="$tmp/repo"
 new_repo "$repo"
@@ -50,12 +54,26 @@ check "--check passes the filtered file" eq "$?" 0
 git -C "$repo" commit -qm one
 sed -i 's/hunter2/changed/' "$repo/servers/a/server.properties"
 check "a new password alone is no change to git" test -z "$(git -C "$repo" status --porcelain)"
+tac "$repo/servers/a/server.properties" >"$tmp/swapped" && cp -- "$tmp/swapped" "$repo/servers/a/server.properties"
+check "nor are the same lines in another order" test -z "$(git -C "$repo" status --porcelain)"
+config="$repo/docker/servers/a/data/config"
+mkdir -p "$config/deep"
+for file in "$config/x.properties" "$config/deep/y.properties"; do
+    printf '#Sat Dec 19 17:17:04 GMT 2026\nz=1\na=b\n' >"$file"
+done
+git -C "$repo" add -A && git -C "$repo" commit -qm two
+check "config files keep their order, without the date" \
+    eq "$(git -C "$repo" show HEAD:docker/servers/a/data/config/x.properties)" $'z=1\na=b'
+sed -i 's/Dec 19/Dec 20/' "$config/x.properties" "$config/deep/y.properties"
+check "a new date alone is no change to git" test -z "$(git -C "$repo" status --porcelain)"
+sed -i 's/a=b/a=c/' "$config/x.properties"
+check "...but a new setting is" contains "$(git -C "$repo" status --porcelain)" "config/x.properties"
+git -C "$repo" commit -qam three
 # Setting changes aside and back (git stash, as pre-commit does) checks the file out:
 # that must work and bring the change back, with the secrets blank (git stores the
 # filtered copy, so the stash has no secrets to give back).
 printf 'motd=changed\n' >>"$repo/servers/a/server.properties"
-expected="$blanked
-motd=changed"
+expected="${blanked/motd=A server/motd=A server$'\n'motd=changed}"
 git -C "$repo" stash -q
 check "git stash works on a filtered file" eq "$?" 0
 check "...checking out the stored copy (secrets blank)" \
@@ -89,6 +107,10 @@ printf 'rcon.password=x\n' >"$plain/My Server/server.properties"
 git -C "$plain" add -A
 out=$(cd "$plain" && scripts/secret-filter.sh --check 2>&1)
 check "--check quotes paths with spaces in its fix command" contains "$out" 'My\ Server/server.properties'
+printf '#Sat Dec 19 17:17:04 GMT 2026\nrcon.password=\n' >"$plain/My Server/server.properties"
+git -C "$plain" add -A
+(cd "$plain" && scripts/secret-filter.sh --check 2>/dev/null)
+check "--check doesn't take the date for a secret" eq "$?" 0
 git -C "$plain" rm -q --cached -- "My Server/server.properties"
 
 # --install only touches the repo the script belongs to.
