@@ -681,9 +681,12 @@ def backup_current(server: Server) -> Path:
 
 def apply_plan(server: Server, plan: Plan) -> None:
     mods_dir = server.root / "mods"
+    # Every old file goes before any new one comes: a new mod may have the file name another
+    # mod's old file had.
     for change in plan.mod_changes:
         if change.old is not None and change.old.rel != change.new.rel:
             change.old.path.unlink()
+    for change in plan.mod_changes:
         target = mods_dir / change.new.rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(change.new.path, target)

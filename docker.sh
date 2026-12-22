@@ -49,6 +49,9 @@
 #   <name>-<time>-manual.tar.gz    live, from "backup" (without Distant Horizons)
 #   <name>-<time>-shutdown.tar.gz  full, from down/restart/Ctrl+C, made while the server is off
 #   <name>-<time>-prerestore.tar.gz  full, made by restore just before it (newest 5 kept)
+# One at a time per server: up, down, restart, restore and sync refuse to start while
+# another of them is working on it, so nothing starts the server in the middle of a backup
+# or restore.
 # A crash never triggers a backup: no shutdown backup is made if the server was not running
 # or did not stop cleanly, and "restart" then leaves it down so you can look first.
 set -uo pipefail
@@ -214,6 +217,26 @@ running_id() {
         && printf '%s\n' "$id"
 }
 
+# lock_server: from here until this script ends (or unlock_server), no other docker.sh may
+# start, stop, restore or sync this server. Fails, saying so, if one is doing that now. The
+# commands this runs hold the lock too, so it lasts as long as they do.
+server_locked=false
+lock_server() {
+    [[ "$server_locked" == true ]] && return 0
+    exec 8<>"$server_folder/.action.lock" || return 1
+    if ! flock -n 8; then
+        exec 8>&-
+        printf 'Error: %s is busy: it is being started, stopped, backed up, restored or synced\n' "$name" >&2
+        printf 'from another window or the server page. Try again when that is done.\n' >&2
+        return 1
+    fi
+    server_locked=true
+}
+unlock_server() {
+    exec 8>&-
+    server_locked=false
+}
+
 bad_option() {
     printf 'Error: unknown option for %s: %s\n' "$action" "$1" >&2
     exit 2
@@ -277,6 +300,7 @@ full_backup() {
 # warning (the server keeps running).
 shutdown() {
     local how=$1 now=$2 no_backup=$3 kind=${4:-shutdown} id
+    lock_server || return 1
     if ! id=$(running_id); then
         printf 'Server %s is not running (stopped or crashed). No backup made.\n' "$name"
         if [[ "$how" == down ]]; then
@@ -437,6 +461,7 @@ restore_backup() {
     local archive=$1 no_backup=$2 start=$3 was_running=false rc
     # Beside data/, on the same disk, so the swap is two quick renames.
     local new_dir old_dir
+    lock_server || return 1
     new_dir="$(dirname -- "$data_dir")/.restore-new"
     old_dir="$(dirname -- "$data_dir")/.restore-old"
     if [[ -e "$old_dir" ]]; then
@@ -542,10 +567,14 @@ attach_console() {
                 ;;
             10)
                 printf '\n'
-                shutdown down false false
-                rc=$?
-                ((rc == 2)) || return "$rc"
-                # Cancelled: back to the console, showing only recent log lines.
+                # Busy (another window or the page is stopping it, say): stay in the console.
+                if lock_server; then
+                    shutdown down false false
+                    rc=$?
+                    ((rc == 2)) || return "$rc"
+                    unlock_server
+                fi
+                # Cancelled or busy: back to the console, showing only recent log lines.
                 [[ "$logs" == all ]] && logs='tail'
                 ;;
             11)
@@ -582,6 +611,7 @@ case "$action" in
             attach_console tail
             exit $?
         fi
+        lock_server || exit 1
         # Something else already has the game port: most likely the legacy copy of this
         # server, which uses the same port. Say so rather than let Docker fail obscurely.
         if (: <>"/dev/tcp/127.0.0.1/$GAME_PORT") 2>/dev/null; then
@@ -591,6 +621,7 @@ case "$action" in
             exit 1
         fi
         compose up -d || exit 1
+        unlock_server
         if [[ "$detach" == true ]]; then
             printf 'Started in the background: ./docker.sh %s attach to watch it.\n' "$name"
             exit 0
@@ -698,6 +729,8 @@ case "$action" in
         ;;
     sync)
         for opt in "$@"; do [[ "$opt" == --dry-run ]] || bad_option "$opt"; done
+        # Only showing the plan changes nothing, so it needs no lock.
+        (($#)) || lock_server || exit 1
         exec python3 -I "$repo_root/scripts/sync-mods.py" "$NAME" "$@"
         ;;
     status)

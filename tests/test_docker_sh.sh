@@ -139,6 +139,63 @@ check "up: port in use stops with a clear message" \
 kill "$listener" 2>/dev/null
 wait "$listener" 2>/dev/null
 
+# One action at a time per server: refused, before Docker is asked for anything, while
+# another docker.sh holds the server's lock.
+backup=selftest-t1-20260101-000000-auto.tar.gz
+touch "$repo/docker/servers/selftest-t1/backups/$backup"
+lock="$repo/docker/servers/selftest-t1/.action.lock"
+fake_docker=$(<"$tmp/bin/docker")
+cat >"$tmp/bin/docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$tmp/docker-calls"
+case "\$*" in
+    *"config --format json"*)
+        d=$repo/docker/servers/selftest-t1
+        printf '{"services":{"mc":{"volumes":[{"target":"/data","source":"%s/data"}]},' "\$d"
+        printf '"backups":{"volumes":[{"target":"/backups","source":"%s/backups"}]}}}' "\$d"
+        ;;
+    # Running only while the file "running" exists.
+    *" ps -q mc") [[ -f "$tmp/running" ]] && echo id ;;
+    "inspect -f {{.State.Running}} id") echo true ;;
+esac
+EOF
+nothing_started() { ! grep -qsE -- '-p selftest-t1 (up|down|start|stop)' "$tmp/docker-calls"; }
+exec 7<>"$lock"
+flock 7
+for action in "up -d" down "down --now" restart "restore $backup" "restore $backup --no-backup" sync; do
+    rm -f "$tmp/docker-calls"
+    # Unquoted on purpose: "$action" holds the command and its options, to be split.
+    # shellcheck disable=SC2086
+    ds selftest-t1 $action 7>&-
+    check "busy server: refuses '$action'" eq "$rc:$(contains "$out" "selftest-t1 is busy" && echo y)" "1:y"
+    check "...and starts or stops nothing" nothing_started
+done
+ds selftest-t1 status 7>&-
+check "busy server: status still works" eq "$rc" 0
+# Ctrl+C in an attached window (the console's exit code 10), then Ctrl+D (0).
+cp "$repo/docker/console.py" "$tmp/console.py"
+cat >"$repo/docker/console.py" <<EOF
+import pathlib, sys
+seen = pathlib.Path("$tmp/console-seen")
+first = not seen.exists()
+seen.touch()
+sys.exit(10 if first else 0)
+EOF
+touch "$tmp/running"
+rm -f "$tmp/docker-calls"
+ds selftest-t1 attach 7>&-
+check "busy server: Ctrl+C while attached goes back to the console" \
+    eq "$rc:$(contains "$out" "is busy" && contains "$out" "Detached" && echo y)" "0:y"
+check "...and stops nothing" nothing_started
+rm -f "$tmp/running"
+mv "$tmp/console.py" "$repo/docker/console.py"
+exec 7>&-
+ds selftest-t1 up -d
+check "not busy any more: up works" eq "$rc" 0
+check "...and leaves the server free" flock -n "$lock" true
+rm -f "$repo/docker/servers/selftest-t1/backups/$backup"
+printf '%s\n' "$fake_docker" >"$tmp/bin/docker"
+
 if [[ -n "$real_docker" ]] && "$real_docker" compose version >/dev/null 2>&1; then
     ln -sf -- "$real_docker" "$tmp/bin/docker"
     ds selftest-t1 status

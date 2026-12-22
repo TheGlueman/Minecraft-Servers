@@ -285,6 +285,18 @@ class Plan(TempDirTest):
         self.assertEqual((self.s / "mods.txt").read_text().split(), mods)
         self.assertEqual(sync.build_plan(self.server).mod_changes, [])
 
+    def test_new_mod_takes_the_name_of_an_old_file(self) -> None:
+        profile, root = self.root / "names-profile", self.root / "names-server"
+        fabric_jar(profile / "mods/a.jar", "new-mod", "1")
+        fabric_jar(profile / "mods/z.jar", "old-mod", "2")
+        fabric_jar(root / "mods/a.jar", "old-mod", "1")
+        server = sync.Server("names", root, root / "backups", "", profile, [], [])
+        sync.apply_plan(server, sync.build_plan(server))
+        self.assertEqual(
+            {k: (m.rel, m.version) for k, m in sync.read_mods(root / "mods").items()},
+            {"new-mod": ("a.jar", "1"), "old-mod": ("z.jar", "2")},
+        )
+
     def test_backup_current(self) -> None:
         backup = sync.backup_current(self.server)
         self.assertEqual(backup.parent, self.root / "bk")

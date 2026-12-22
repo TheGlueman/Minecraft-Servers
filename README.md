@@ -130,6 +130,10 @@ warning), `down --no-backup`.
 After a crash Docker restarts the server, up to 3 times. Stopping it yourself never
 triggers a restart.
 
+Only one of `up`, `down`, `restart`, `restore` and `sync` works on a server at a time,
+whether from a terminal or the server page: a second one says the server is busy and does
+nothing.
+
 Backups go in `docker/servers/<name>/backups/`, named by kind, keeping the newest 10
 of each kind:
 
