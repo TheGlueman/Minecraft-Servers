@@ -470,6 +470,8 @@ def check_name(name: str) -> Path:
             f"Bad name {name!r}: use lowercase letters, digits and dashes, starting with a "
             "letter (like my-server)."
         )
+    if name in ("new", "gui", "dns"):
+        raise SetupError(f"{name} is a docker.sh command, so it can't be a server's name.")
     folder = REPO_ROOT / "docker" / "servers" / name
     if folder.exists():
         raise SetupError(f"{folder} already exists.")

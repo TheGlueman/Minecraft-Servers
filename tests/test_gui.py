@@ -10,11 +10,13 @@ from __future__ import annotations
 import contextlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +25,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("gui_app", REPO_ROOT / "gui" / "app.py")
@@ -248,6 +251,88 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(values["BIND_ADDRESS"], "")
 
 
+FAKE_TAILSCALE = """#!/usr/bin/env bash
+echo "$*" >>"$FAKE/calls"
+case "$*" in
+    "status --json") cat "$FAKE/status" ;;
+    "serve status --json") cat "$FAKE/serve" ;;
+    *) exit "$(cat "$FAKE/exit")" ;;
+esac
+"""
+
+
+class TestSetupPhone(unittest.TestCase):
+    """--setup-phone, with a fake tailscale command."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        script = self.folder / "tailscale"
+        script.write_text(FAKE_TAILSCALE)
+        script.chmod(0o755)
+        path = f"{self.folder}:{os.environ['PATH']}"
+        env = mock.patch.dict(os.environ, {"PATH": path, "FAKE": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.remote = self.folder / "config" / "gui-remote.json"
+        self.signed_in("Running")
+        (self.folder / "serve").write_text("{}")
+        (self.folder / "exit").write_text("0")
+
+    def signed_in(self, state: str) -> None:
+        status = {
+            "BackendState": state,
+            "Self": {"DNSName": "mc.example.ts.net.", "UserID": 7},
+            "User": {"7": {"LoginName": "me@example.org"}, "8": {"LoginName": "x@example.org"}},
+        }
+        (self.folder / "status").write_text(json.dumps(status))
+
+    def served(self, target: str) -> None:
+        handlers = {"Handlers": {"/": {"Proxy": target}}}
+        (self.folder / "serve").write_text(json.dumps({"Web": {"mc.example.ts.net:443": handlers}}))
+
+    def run_setup(self, port: int = 8765) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = gui.setup_phone(port, self.remote)
+        return code, out.getvalue()
+
+    def test_sets_it_up(self) -> None:
+        code, out = self.run_setup()
+        self.assertEqual(code, 0)
+        self.assertIn("https://mc.example.ts.net", out)
+        calls = (self.folder / "calls").read_text().splitlines()
+        self.assertEqual(calls[-1], "serve --bg --https=443 http://127.0.0.1:8765")
+        self.assertEqual(
+            json.loads(self.remote.read_text()),
+            {"host": "mc.example.ts.net", "login": "me@example.org"},
+        )
+        self.assertEqual(self.remote.stat().st_mode & 0o777, 0o600)
+        # Again, and on another port, once it is ours.
+        self.served("http://127.0.0.1:8765")
+        self.assertEqual(self.run_setup(8766)[0], 0)
+
+    def test_not_signed_in(self) -> None:
+        self.signed_in("NeedsLogin")
+        code, out = self.run_setup()
+        self.assertEqual(code, 1)
+        self.assertIn("tailscale up", out)
+        self.assertFalse(self.remote.exists())
+
+    def test_leaves_something_else_alone(self) -> None:
+        self.served("http://127.0.0.1:3000")
+        code, out = self.run_setup()
+        self.assertEqual(code, 1)
+        self.assertIn("something else", out)
+        self.assertNotIn("--bg", (self.folder / "calls").read_text())
+
+    def test_serve_refused(self) -> None:
+        (self.folder / "exit").write_text("1")
+        self.assertEqual(self.run_setup()[0], 1)
+        self.assertFalse(self.remote.exists())
+
+
 class TestCollector(unittest.TestCase):
     def test_a_failed_conf_read_is_tried_again(self) -> None:
         repo = FakeRepo()
@@ -399,7 +484,7 @@ class TestJobs(unittest.TestCase):
     def setUp(self) -> None:
         self.repo = FakeRepo()
         self.done = threading.Event()
-        self.jobs = gui.Jobs(self.repo.root / "docker.sh", self.done.set)
+        self.jobs = gui.Jobs(self.repo.root / "docker.sh", self.done.set, self.repo.root / "locks")
 
     def tearDown(self) -> None:
         self.repo.cleanup()
@@ -457,6 +542,32 @@ class TestJobs(unittest.TestCase):
                 os.killpg(job.process.pid, signal.SIGKILL)
             self.finished(job)
 
+    def test_an_action_outlives_the_page(self) -> None:
+        """A page killed mid-action: the action finishes, and a new page sees it is busy."""
+        marker = self.repo.root / "finished"
+        (self.repo.root / "docker.sh").write_text(
+            f"#!/bin/bash\nexec 9>/dev/null\nfor i in 1 2 3 4; do echo $i; sleep 0.3; done\n"
+            f"touch '{marker}'\n"
+        )
+        page = (
+            "import importlib.util, os, sys, time\nfrom pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('g', sys.argv[1])\n"
+            "g = importlib.util.module_from_spec(spec); sys.modules['g'] = g\n"
+            "spec.loader.exec_module(g)\nroot = Path(sys.argv[2])\n"
+            "jobs = g.Jobs(root / 'docker.sh', print, root / 'locks')\n"
+            "job = jobs.start('test-one', 'Restore', ['test-one'])\n"
+            "while not job.lines: time.sleep(0.01)\nos._exit(0)\n"
+        )
+        app = str(REPO_ROOT / "gui" / "app.py")
+        subprocess.run([sys.executable, "-B", "-c", page, app, str(self.repo.root)], check=True)
+        self.assertFalse(marker.exists())
+        with self.assertRaisesRegex(gui.BusyError, "before the page was restarted"):
+            self.jobs.start("test-one", "Start", ["test-one"])
+        self.assertIsNone(self.jobs.busy("test-one"))
+        wait_for(marker.exists)
+        time.sleep(0.1)
+        self.finished(self.jobs.start("test-one", "Start", ["test-one"]))
+
     def test_a_job_that_cannot_start_frees_the_server(self) -> None:
         (self.repo.root / "docker.sh").chmod(0o644)
         with self.assertRaises(OSError):
@@ -483,7 +594,7 @@ class TestWeb(unittest.TestCase):
         handler = cast("type[BaseHTTPRequestHandler]", Handler)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.httpd.server_address[1]
-        app = gui.App(self.repo.root, self.port)
+        app = gui.App(self.repo.root, self.port, self.repo.root / "locks")
         app.collector.find_servers()
         Handler.app = app
         self.app = app
@@ -513,7 +624,7 @@ class TestWeb(unittest.TestCase):
         try:
             return response.status, json.loads(data)
         except ValueError:
-            return response.status, data.decode()
+            return response.status, data.decode("utf-8", "replace")
 
     def test_page_and_files(self) -> None:
         status, body = self.request("GET", "/")
@@ -530,6 +641,54 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(
             self.request("GET", "/api/state", headers={"Host": f"127.0.0.1:{self.port}"})[0], 200
         )
+
+    def allow_phone(self) -> dict[str, str]:
+        """As --setup-phone leaves it; returns what Tailscale's proxy sends for that account."""
+        self.app.remote_file = self.repo.root / "gui-remote.json"
+        self.app.remote_file.write_text('{"host": "mc.example.ts.net", "login": "me@example.org"}')
+        return {
+            "Host": "mc.example.ts.net",
+            "X-Forwarded-For": "100.64.0.2",
+            "Tailscale-User-Login": "me@example.org",
+        }
+
+    def test_phone_over_tailscale(self) -> None:
+        phone = self.allow_phone()
+        self.assertEqual(self.request("GET", "/", headers=phone)[0], 200)
+        self.assertEqual(self.request("GET", "/api/state", headers=phone)[0], 200)
+        origin = {**phone, "Origin": "https://mc.example.ts.net"}
+        start = {"action": "start"}
+        self.assertEqual(self.request("POST", "/api/action/test-one", start, origin)[0], 200)
+        for bad in ("https://evil.example", "http://mc.example.ts.net", "http://localhost:8765"):
+            headers = {**phone, "Origin": bad}
+            self.assertEqual(self.request("POST", "/api/action/test-one", start, headers)[0], 403)
+        # The PC itself still gets in as before.
+        self.assertEqual(self.request("GET", "/api/state")[0], 200)
+
+    def test_only_your_tailscale_account(self) -> None:
+        phone = self.allow_phone()
+        local = f"localhost:{self.port}"
+        nobody = {k: v for k, v in phone.items() if k != "Tailscale-User-Login"}
+        for headers in (
+            {**phone, "Tailscale-User-Login": "friend@example.org"},
+            nobody,
+            # The Host is the sender's own claim: saying "localhost" must not skip the check.
+            {**phone, "Tailscale-User-Login": "friend@example.org", "Host": local},
+            {**nobody, "Host": local},
+            {**phone, "Host": "other.example.ts.net"},
+        ):
+            self.assertEqual(self.request("GET", "/api/state", headers=headers)[0], 403, headers)
+        # Not set up (or a damaged file): nobody.
+        self.app.remote_file.write_text("{")
+        self.assertEqual(self.request("GET", "/", headers=phone)[0], 403)
+        self.app.remote_file.unlink()
+        self.assertEqual(self.request("GET", "/", headers=phone)[0], 403)
+
+    def test_installable(self) -> None:
+        status, manifest = self.request("GET", "/static/manifest.webmanifest")
+        self.assertEqual(status, 200)
+        for icon in manifest["icons"]:
+            self.assertEqual(self.request("GET", icon["src"])[0], 200)
 
     def test_no_api_for_other_websites(self) -> None:
         cross = {"Sec-Fetch-Site": "cross-site"}

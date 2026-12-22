@@ -15,23 +15,22 @@ address changes.
 1. Copy `scripts/dns.env.example` to `~/.config/minecraft-servers/dns.env`.
 2. Set `DNS_UPDATE_URL` to the private FreeDNS update URL from the existing
    updater configuration. Keep the value quoted and do not commit this file.
-3. Install and enable the user service:
+3. Keep it readable only by you, and run it in the background, now and every time the PC
+   starts:
 
    ```sh
-   mkdir -p ~/.config/systemd/user
-   cp scripts/systemd/minecraft-dns-updater.service ~/.config/systemd/user/
    chmod 600 ~/.config/minecraft-servers/dns.env
-   systemctl --user daemon-reload
-   systemctl --user enable --now minecraft-dns-updater.service
+   ./docker.sh dns --install-service
    ```
 
-The service file assumes this workspace is at `~/Minecraft-Servers`. Update its
-`ExecStart` path if the workspace is elsewhere. Check its output with
-`systemctl --user status minecraft-dns-updater.service` and
-`journalctl --user -u minecraft-dns-updater.service`.
+`./docker.sh dns` alone runs it in the terminal instead; while the service runs, it only
+says so. `./docker.sh dns --remove-service` stops the service and removes it.
 
-To keep the user service running after logging out, enable systemd lingering for
-the account with `loginctl enable-linger louis`.
+It is a systemd user service, made from `scripts/systemd/minecraft-dns-updater.service`
+with this folder's path filled in. If you move this folder, remove it and install it
+again. Check its output with `systemctl --user status minecraft-dns-updater.service` and
+`journalctl --user -u minecraft-dns-updater.service`. Installing it also turns on systemd
+lingering for your account, so it runs without you logging in.
 
 ## Mod sync
 

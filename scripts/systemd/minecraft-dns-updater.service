@@ -1,9 +1,10 @@
+# Installed by ./docker.sh dns --install-service, which fills in @REPO@.
 [Unit]
 Description=Update the shared Minecraft DNS record
 
 [Service]
 Type=simple
-ExecStart=%h/Minecraft-Servers/scripts/dns-updater.sh
+ExecStart="@REPO@/scripts/dns-updater.sh"
 Restart=on-failure
 RestartSec=30
 

@@ -169,6 +169,8 @@ any action already running, alone.
   line, and shows its output live; a shutdown's 10-second warning can be cancelled.
 - **Restore…** (on a server's page): pick any backup and put it back, as `restore`
   above. For a stopped server: back up first or not, and start it after or not.
+- **On a phone** it switches to one column with bigger buttons, and running actions become
+  a bar at the bottom: tap it to open.
 - **From the internet:** for a server open to the network (`BIND_ADDRESS=0.0.0.0`),
   whether players can reach it from outside. It asks
   [mcsrvstat.us](https://mcsrvstat.us), a public status service, to connect to the DNS
@@ -178,7 +180,79 @@ any action already running, alone.
   open; that sends the address and port to mcsrvstat.us.
 
 It only listens on this PC (127.0.0.1) and has no login, so nothing else on your
-network can open it.
+network can open it. The one other way in is your own phone, over Tailscale: see below.
+
+#### Keeping it running
+
+`./docker.sh gui` runs the page in the terminal. To keep it in the background, now and
+every time the PC starts:
+
+```bash
+./docker.sh gui --install-service
+```
+
+`--remove-service` stops that again. While the service runs, `./docker.sh gui` only says
+so. `./docker.sh dns` (the DNS updater, see [scripts/README.md](scripts/README.md)) takes
+the same two options.
+
+It is a systemd user service, `~/.config/systemd/user/minecraft-gui.service`, made from
+`scripts/systemd/minecraft-gui.service` with this folder's path filled in. If you move
+this folder, remove the service and install it again. After changing `gui/app.py`:
+`systemctl --user restart minecraft-gui`. Stopping or restarting it never interrupts a
+backup, restore or shutdown it had started; only that action's output is lost from the
+page. Its messages: `journalctl --user -u minecraft-gui`.
+
+#### On your phone, from anywhere
+
+[Tailscale](https://tailscale.com) is a private VPN between your own devices. It passes
+the page from this PC to your phone; nothing is opened on the router, the home network
+or the firewall. It is free for personal use.
+
+On the PC, once:
+
+1. Install Tailscale, start it, and sign in with the link it prints (`mc` is the name
+   the PC gets):
+
+   ```bash
+   sudo pacman -S tailscale
+   sudo systemctl enable --now tailscaled
+   sudo tailscale up --hostname=mc --operator=$USER
+   ```
+
+2. Share the page with your own account. The first time, this prints a link for turning
+   on HTTPS: open it, agree, and it carries on. It ends with the address for the phone.
+
+   ```bash
+   ./docker.sh gui --setup-phone
+   ```
+
+3. Keep the page running: `./docker.sh gui --install-service`.
+
+On the phone (Android):
+
+1. Install **Tailscale** from the Play Store and open it.
+2. Sign in with the **same account** as on the PC, and agree to the VPN connection
+   Android asks about. The PC, `mc`, shows in the list.
+3. Open the address from step 2 above in Chrome: `https://mc.<your-network>.ts.net`.
+4. For an icon on the home screen: Chrome's **⋮** menu, **Add to home screen**, then
+   **Install** if it offers that.
+5. To have it always ready: Android's **Settings**, **Network & internet**, **VPN**, the
+   gear next to Tailscale, **Always-on VPN**. Leave "Block connections without VPN" off.
+
+The PC has to be on and awake. If the page doesn't open:
+
+- Tailscale is off on the phone, or signed in to another account.
+- "This Tailscale account or address may not open this page": run `--setup-phone` again
+  (also after renaming the PC in Tailscale).
+- A 502 error: the page isn't running on the PC.
+
+How it is kept private: only devices on your Tailscale network can reach the address, and
+the page also checks that the request comes from your account (saved in
+`~/.config/minecraft-servers/gui-remote.json`), so a device you share the PC with doesn't
+get in. The phone can do everything the PC can, so keep its screen lock on, and if you
+lose it, remove it at <https://login.tailscale.com/admin/machines>. The name
+`mc.<your-network>.ts.net` is listed in public certificate logs; it only shows that the
+name exists. To undo it all: `tailscale serve --https=443 off`, and delete that file.
 
 ### How a Docker server is put together
 
@@ -240,7 +314,8 @@ Run these after changing any of the scripts:
 
 ```sh
 tests/run.sh          # fast: backup pruning and hooks, docker.sh checks, the secrets filter,
-                      # sync-mods, new-server and the server page (seconds)
+                      # sync-mods, new-server, the server page and the background services
+                      # (seconds)
 tests/run.sh --e2e    # also runs a throwaway copy of emily-server through up, backup,
                       # restart, restore, down and crashes (a few minutes; emily-server
                       # must be stopped)

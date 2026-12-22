@@ -8,6 +8,7 @@ const HISTORY_MS = 10000;
 const JOB_POLL_MS = 1000;
 const LOG_LINES = 2000;
 const HOUR = 3600;
+const PHONE = window.matchMedia("(max-width: 640px)");
 
 let state = null;
 let route = null;
@@ -111,7 +112,10 @@ function bar(fraction) {
   );
 }
 
+// A time limit, or a request on a connection that died (a phone leaving Wi-Fi) would hang and
+// the page would show old numbers without a word. Longer when the PC runs something for it.
 async function api(path, body) {
+  const limit = body || path === "/api/instances" ? 45000 : 10000;
   const options = body
     ? {
         method: "POST",
@@ -119,6 +123,7 @@ async function api(path, body) {
         body: JSON.stringify(body),
       }
     : {};
+  options.signal = AbortSignal.timeout(limit);
   const response = await fetch(path, options);
   let data = null;
   try {
@@ -126,7 +131,11 @@ async function api(path, body) {
   } catch {
     data = { error: `HTTP ${response.status}` };
   }
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data.error || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -594,7 +603,8 @@ function addJob(view) {
   jobs.set(view.id, {
     view,
     lines: [],
-    collapsed: false,
+    // On a phone the panel is a bar at the bottom: tap it to open.
+    collapsed: PHONE.matches,
     polling: false,
     next: 0,
   });
@@ -614,13 +624,25 @@ async function pollJob(id) {
       job.view = view;
       drawJobs();
       if (view.done) {
+        // Something to read: why it failed, or the plan to agree to.
+        if (view.returncode !== 0 || view.title === "Sync mods: plan")
+          job.collapsed = false;
+        drawJobs();
         refresh();
         break;
       }
       await new Promise((r) => setTimeout(r, JOB_POLL_MS));
     }
-  } catch {
-    // The page (or the job) went away; stop polling.
+  } catch (error) {
+    // No connection: refresh() starts this again. A job the page no longer knows was
+    // started before the page was restarted: it carries on, but its output is lost.
+    if (error.status === 404) {
+      job.view = { ...job.view, done: true, cancellable: false, lost: true };
+      job.lines.push(
+        "(The page was restarted, so the rest of the output is lost. The action itself carries on.)",
+      );
+      drawJobs();
+    }
   } finally {
     job.polling = false;
   }
@@ -628,6 +650,8 @@ async function pollJob(id) {
 
 function jobStatus(view) {
   if (!view.done) return el("span", { class: "pill state-busy" }, "Running");
+  if (view.lost)
+    return el("span", { class: "pill state-stopped" }, "Lost track");
   if (view.returncode === 0)
     return el("span", { class: "pill state-running" }, "Done");
   return el(
@@ -697,7 +721,14 @@ function drawJobs() {
         { class: "job", "data-job": id },
         el(
           "div",
-          { class: "job-head" },
+          {
+            class: "job-head",
+            onclick: (event) => {
+              if (event.target.closest("button")) return;
+              job.collapsed = !job.collapsed;
+              drawJobs();
+            },
+          },
           el("span", { class: "status" }),
           el("strong", {}, `${job.view.server}: ${job.view.title}`),
           el("span", { class: "controls" }),
@@ -747,7 +778,8 @@ function drawJobs() {
     const extra = node.querySelector(".job-extra");
     const buttons = jobButtons(id, job);
     update(extra, buttons);
-    extra.hidden = !buttons.length;
+    // The few seconds to cancel a shutdown in: shown even while the box is closed.
+    extra.hidden = !buttons.length || (job.collapsed && !view.cancellable);
   }
 }
 
@@ -760,20 +792,23 @@ function drawPc() {
     box.replaceChildren();
     return;
   }
-  const item = (label, fraction, text) =>
+  const item = (label, fraction, ...text) =>
     el(
       "div",
       { class: "pc-item" },
       el("span", { class: "label" }, label),
       bar(fraction),
-      el("span", {}, text),
+      el("span", { class: "text" }, text),
     );
+  // "of" the total: left out on a phone, where the bar shows it.
+  const of = (total) => el("span", { class: "wide" }, ` / ${bytes(total)}`);
   const items = [
     item("CPU", (pc.cpu || 0) / 100, percent(pc.cpu)),
     item(
       "RAM",
       pc.ram_used / pc.ram_total,
-      `${bytes(pc.ram_used)} / ${bytes(pc.ram_total)}`,
+      bytes(pc.ram_used),
+      of(pc.ram_total),
     ),
   ];
   if (pc.swap_total) {
@@ -781,7 +816,8 @@ function drawPc() {
       item(
         "Swap",
         pc.swap_used / pc.swap_total,
-        `${bytes(pc.swap_used)} / ${bytes(pc.swap_total)}`,
+        bytes(pc.swap_used),
+        of(pc.swap_total),
       ),
     );
   }
@@ -789,7 +825,8 @@ function drawPc() {
     item(
       "Disk",
       1 - pc.disk_free / pc.disk_total,
-      `${bytes(pc.disk_free)} free`,
+      bytes(pc.disk_free),
+      " free",
     ),
   );
   box.replaceChildren(...items);
@@ -978,32 +1015,44 @@ function chart({ title, points, index, color, max, format, now }) {
       }),
     );
   }
-  const grid = [0.5, 1].map((f) => [
+  const levels = [0.5, 1].map((f) => top * f);
+  const grid = levels.map((v) =>
     svg("line", {
       class: "grid",
       x1: 0,
       x2: width,
-      y1: y(top * f),
-      y2: y(top * f),
+      y1: y(v),
+      y2: y(v),
       "vector-effect": "non-scaling-stroke",
     }),
-    svg("text", { class: "axis", x: 4, y: y(top * f) + 11 }, format(top * f)),
-  ]);
+  );
   const latest = values.length ? format(values.at(-1)) : "–";
   return el(
     "div",
     { class: "chart" },
     el("h3", {}, title, el("span", {}, `now ${latest} · last hour`)),
-    svg(
-      "svg",
-      {
-        viewBox: `0 0 ${width} ${height}`,
-        preserveAspectRatio: "none",
-        role: "img",
-        "aria-label": `${title}, last hour`,
-      },
-      grid,
-      shapes,
+    el(
+      "div",
+      { class: "plot" },
+      svg(
+        "svg",
+        {
+          viewBox: `0 0 ${width} ${height}`,
+          preserveAspectRatio: "none",
+          role: "img",
+          "aria-label": `${title}, last hour`,
+        },
+        grid,
+        shapes,
+      ),
+      // Beside the drawing, not in it: it is stretched to fit, which would squash text.
+      levels.map((v) =>
+        el(
+          "span",
+          { class: "axis", style: `top:${y(v).toFixed(0)}px` },
+          format(v),
+        ),
+      ),
     ),
   );
 }
@@ -1402,12 +1451,18 @@ function draw() {
 }
 
 async function refresh() {
+  if (document.hidden) return; // A phone in a pocket: don't use its battery and data.
+  const offline = document.getElementById("offline");
   try {
     state = await api("/api/state");
+    offline.hidden = true;
+    // Followed before the connection dropped: pick them up again.
+    for (const [id, job] of jobs) if (!job.view.done) pollJob(id);
     // Actions started elsewhere (another tab, before a reload) still show up.
     for (const job of state.jobs) if (!job.done) addJob(job);
   } catch {
     // Keep the last state; the next poll tries again.
+    offline.hidden = false;
   }
   draw();
 }
@@ -1424,6 +1479,7 @@ function onRoute() {
 }
 
 window.addEventListener("hashchange", onRoute);
+document.addEventListener("visibilitychange", refresh);
 document.getElementById("new-button").addEventListener("click", openNewDialog);
 document.getElementById("new-form").addEventListener("submit", submitNew);
 document

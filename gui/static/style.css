@@ -218,6 +218,14 @@ small {
   background: var(--bad);
 }
 
+.offline {
+  margin: 0;
+  padding: 8px 24px;
+  background: var(--bad);
+  color: #ffffff;
+  text-align: center;
+}
+
 /* ---------------------------------------------------------------- home */
 
 main {
@@ -228,7 +236,7 @@ main {
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 16px;
 }
 
@@ -379,6 +387,10 @@ main {
   font-weight: 400;
 }
 
+.plot {
+  position: relative;
+}
+
 .chart svg {
   display: block;
   width: 100%;
@@ -393,7 +405,9 @@ main {
 }
 
 .chart .axis {
-  fill: var(--muted);
+  position: absolute;
+  left: 4px;
+  color: var(--muted);
   font-size: 10px;
 }
 
@@ -509,6 +523,7 @@ select:focus {
 }
 
 .job-head {
+  cursor: pointer;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -541,9 +556,7 @@ select:focus {
   gap: 6px;
 }
 
-.job-extra[hidden],
-.job.collapsed pre,
-.job.collapsed .job-extra {
+.job.collapsed pre {
   display: none;
 }
 
@@ -673,17 +686,156 @@ dialog .backup-list label:has(input:checked) {
   margin: 0;
 }
 
+/* ---------------------------------------------------------------- phones */
+
 @media (max-width: 640px) {
   .top {
     flex-wrap: wrap;
-    padding: 10px 16px;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  }
+
+  /* One slim row: a label and a number over each bar. */
+  .pc {
+    order: 1;
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    gap: 10px;
+    font-size: 12px;
+  }
+
+  .pc-item {
+    flex: 1 1 0;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2px 4px;
+    min-width: 0;
+  }
+
+  .pc-item .text {
+    white-space: nowrap;
+  }
+
+  .pc-item .bar {
+    order: 1;
+    width: 100%;
+    height: 6px;
+  }
+
+  .wide {
+    display: none;
   }
 
   main {
-    padding: 16px 16px 260px;
+    padding: 12px 12px calc(120px + env(safe-area-inset-bottom));
+  }
+
+  /* Big enough to tap. */
+  .button,
+  .button.small,
+  input:not([type="checkbox"], [type="radio"]),
+  select {
+    min-height: 44px;
+    justify-content: center;
+    font-size: 16px;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    flex: none;
+    width: 20px;
+    height: 20px;
+  }
+
+  .card-head:last-child {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   }
 
   .page-head .actions {
+    flex: 1 0 100%;
     margin-left: 0;
+  }
+
+  .back {
+    display: inline-block;
+    padding: 8px 0;
+  }
+
+  .tiles {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .tile .value {
+    font-size: 17px;
+  }
+
+  .section {
+    padding: 12px;
+  }
+
+  #backups {
+    overflow-x: auto;
+  }
+
+  .log {
+    height: 55dvh;
+    overscroll-behavior: contain;
+    font-size: 12px;
+  }
+
+  .console input {
+    min-width: 0;
+  }
+
+  /* Actions: a bar along the bottom. */
+  .jobs {
+    inset: auto 0 0;
+    gap: 0;
+    width: auto;
+    max-height: 80dvh;
+    overflow-y: auto;
+  }
+
+  .job {
+    flex: none;
+    border-width: 1px 0 0;
+    border-radius: 0;
+  }
+
+  .job:last-child {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .job pre {
+    max-height: 45dvh;
+    overscroll-behavior: contain;
+  }
+
+  .job-extra .button {
+    flex: 1;
+  }
+
+  /* Dialogs: a sheet across the bottom of the screen. */
+  dialog,
+  dialog#restore-dialog {
+    width: 100%;
+    max-width: none;
+    max-height: 90dvh;
+    margin: auto 0 0;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+    border-width: 1px 0 0;
+    border-radius: 16px 16px 0 0;
+  }
+
+  .dialog-buttons {
+    flex-direction: column-reverse;
   }
 }

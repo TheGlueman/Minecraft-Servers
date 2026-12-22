@@ -4,7 +4,9 @@
     ./docker.sh gui [--port 8765]
 
 Open http://localhost:8765 while it runs; Ctrl+C stops it (servers and any action already
-running carry on). It listens on 127.0.0.1 only and has no login, so only this PC can use it.
+running carry on). It listens on 127.0.0.1 only and has no login, so only this PC can use it;
+--setup-phone also lets in your own Tailscale account, through Tailscale's proxy on this PC.
+--install-service (see scripts/background.sh) keeps it running in the background.
 
 Everything that changes a server (start, stop, restart, backup, sync, new, console commands)
 runs docker.sh, so the page behaves exactly like the command line. Only the status is read
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import fcntl
 import importlib.util
 import json
 import mimetypes
@@ -29,6 +32,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -48,6 +52,11 @@ POLL_SECONDS = 5
 # The check from the internet: run on its own every hour for a running server open to
 # the network, and when asked.
 OUTSIDE_SECONDS = 3600
+# Who may open the page over Tailscale: written by --setup-phone. Outside the repo, since it
+# holds the account's email address.
+REMOTE_FILE = Path.home() / ".config" / "minecraft-servers" / "gui-remote.json"
+# One lock file per server, held by the action running on it.
+LOCKS_DIR = Path.home() / ".local" / "state" / "minecraft-servers" / "page-locks"
 STATUS_SERVICE = "https://api.mcsrvstat.us/3/"
 PUBLIC_IP_SERVICE = "https://api.ipify.org"
 DNS_ENV = Path.home() / ".config" / "minecraft-servers" / "dns.env"
@@ -505,6 +514,8 @@ class Collector:
             self.stats() if any(docker_state(c) != "stopped" for c in containers.values()) else {}
         )
         now = time.time()
+        # Asked each time: a page started at boot may be up before the network is.
+        self.lan = lan_address()
         for server in list(self.servers.values()):
             self.collect_server(server, containers.get((server.name, "mc")), stats, now)
         pc_cpu = self.cpu.read()
@@ -645,10 +656,17 @@ class Job:
 
 
 class Jobs:
-    """Runs docker.sh for the page: one action at a time per server."""
+    """Runs docker.sh for the page: one action at a time per server.
 
-    def __init__(self, docker_sh: Path, on_done: Any) -> None:
+    An action outlives the page (a restart of its service, Ctrl+C), so nothing it needs may
+    belong to the page. Its output goes to a file, not a pipe, whose end would kill it at
+    its next line. It also holds the server's lock file open itself, so a restarted page
+    still knows the server is busy.
+    """
+
+    def __init__(self, docker_sh: Path, on_done: Any, locks_dir: Path) -> None:
         self.docker_sh = docker_sh
+        self.locks_dir = locks_dir
         self.on_done = on_done
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
@@ -672,41 +690,80 @@ class Jobs:
             finished = [j for j in self.jobs.values() if j.returncode is not None]
             for old in sorted(finished, key=lambda j: j.started)[:-50]:
                 del self.jobs[old.id]
-        # Its own session: stopping the page (Ctrl+C) must not interrupt a shutdown or backup.
         try:
-            job.process = subprocess.Popen(
-                job.command,
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                start_new_session=True,
-            )
-        except OSError:
+            output = self._launch(job, stdin)
+        except (OSError, BusyError):
             # Never started: it must not leave the server marked busy.
             with self.lock:
                 del self.jobs[job.id]
             raise
-        threading.Thread(target=self._follow, args=(job, stdin), daemon=True).start()
+        threading.Thread(target=self._follow, args=(job, output), daemon=True).start()
         return job
 
-    def _follow(self, job: Job, stdin: str | None) -> None:
+    def _take_lock(self, server: str) -> int:
+        """The server's lock, as a file descriptor for the action to inherit."""
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        with (self.locks_dir / f"{server}.lock").open("w") as file:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BusyError(
+                    f"{server} is busy: an action from before the page was restarted is still going"
+                ) from None
+            # A high number: docker.sh uses low ones (9) for its own files.
+            return fcntl.fcntl(file, fcntl.F_DUPFD_CLOEXEC, 100)
+
+    def _launch(self, job: Job, stdin: str | None) -> Any:
+        """Start the action; returns its output file, to read from."""
+        lock = self._take_lock(job.server)
+        try:
+            # The files have no name on disk, so they are gone once nobody uses them.
+            with tempfile.TemporaryFile() as answers, tempfile.NamedTemporaryFile() as written:
+                answers.write((stdin or "").encode())
+                answers.seek(0)
+                # Opened apart from the one it writes to: each has its own position.
+                # Not in a "with": _follow() reads it, and closes it, after this returns.
+                output = Path(written.name).open(  # noqa: SIM115
+                    encoding="utf-8", errors="replace", newline="\n"
+                )
+                try:
+                    job.process = subprocess.Popen(
+                        job.command,
+                        stdin=answers,
+                        stdout=written,
+                        stderr=subprocess.STDOUT,
+                        # Its own session: Ctrl+C on the page must not reach it.
+                        start_new_session=True,
+                        pass_fds=[lock],
+                    )
+                except OSError:
+                    output.close()
+                    raise
+                return output
+        finally:
+            os.close(lock)  # the action has its own copy
+
+    def _follow(self, job: Job, output: Any) -> None:
         process = job.process
-        assert process is not None and process.stdout is not None
-        if stdin is not None and process.stdin is not None:
-            with contextlib.suppress(OSError):
-                process.stdin.write(stdin)
-                process.stdin.close()
-        for raw in process.stdout:
-            line = clean(raw.rstrip("\n"))
-            with self.lock:
-                job.lines.append(line)
-                # The 10-second warning is the only safe moment to cancel a shutdown;
-                # Ctrl+C at any other point could cut a backup short.
-                job.warned_at = time.monotonic() if WARNING_LINE in line else None
-        process.stdout.close()
-        process.wait()
+        assert process is not None
+        rest = ""
+        with output:
+            while True:
+                # Asked before reading, so its last lines are never missed.
+                ended = process.poll() is not None
+                *lines, rest = (rest + output.read()).split("\n")
+                if ended and rest:
+                    lines.append(rest)
+                for raw in lines:
+                    line = clean(raw)
+                    with self.lock:
+                        job.lines.append(line)
+                        # The 10-second warning is the only safe moment to cancel a shutdown;
+                        # Ctrl+C at any other point could cut a backup short.
+                        job.warned_at = time.monotonic() if WARNING_LINE in line else None
+                if ended:
+                    break
+                time.sleep(0.1)
         with self.lock:
             job.returncode = process.returncode
             job.warned_at = None
@@ -906,15 +963,28 @@ def load_new_server() -> Any:
 
 
 class App:
-    def __init__(self, repo_root: Path, port: int) -> None:
+    def __init__(self, repo_root: Path, port: int, locks_dir: Path = LOCKS_DIR) -> None:
         self.repo_root = repo_root
         self.port = port
         self.collector = Collector(repo_root)
-        self.jobs = Jobs(repo_root / "docker.sh", self.collector.refresh_soon)
+        self.jobs = Jobs(repo_root / "docker.sh", self.collector.refresh_soon, locks_dir)
         self.outside = Outside()
         self.allowed_hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        self.remote_file = REMOTE_FILE
         # The live logs being watched (docker.sh logs): stopped with the page.
         self.log_processes: set[subprocess.Popen] = set()
+
+    def remote(self) -> tuple[str, str] | None:
+        """(address, account) allowed over Tailscale; read each time, so --setup-phone works
+        while the page runs."""
+        try:
+            value = json.loads(self.remote_file.read_text())
+            host, login = value["host"], value["login"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if isinstance(host, str) and isinstance(login, str) and host and login:
+            return host, login
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -940,13 +1010,41 @@ class Handler(BaseHTTPRequestHandler):
     def error(self, status: HTTPStatus, message: str) -> None:
         self.send_json({"error": message}, status)
 
+    def through_proxy(self) -> bool:
+        """Whether this came through Tailscale's proxy (tailscale serve), not from this PC.
+
+        The proxy always adds these headers, and drops any Tailscale- ones the sender made
+        up. The Host header proves nothing: it is passed on as the sender wrote it.
+        """
+        return any(
+            key.lower().startswith(("x-forwarded-", "tailscale-")) or key.lower() == "forwarded"
+            for key in self.headers
+        )
+
+    def remote_ok(self) -> bool:
+        """Over Tailscale: only the address and the account --setup-phone saved."""
+        remote = self.app.remote()
+        return (
+            remote is not None
+            and self.headers.get("Host", "").lower() == remote[0].lower()
+            and self.headers.get_all("Tailscale-User-Login") == [remote[1]]
+        )
+
     def host_ok(self) -> bool:
-        """Only this page, opened as localhost or 127.0.0.1.
+        """Only this page, opened as localhost or 127.0.0.1, or over your own Tailscale.
 
         The Host check stops DNS-rebinding tricks; the Sec-Fetch-Site check stops other
         websites open in the browser from loading the API (each log view starts a process).
         """
-        if self.headers.get("Host", "") not in self.app.allowed_hosts:
+        if self.through_proxy():
+            if not self.remote_ok():
+                self.error(
+                    HTTPStatus.FORBIDDEN,
+                    "This Tailscale account or address may not open this page. On the PC, run: "
+                    "./docker.sh gui --setup-phone",
+                )
+                return False
+        elif self.headers.get("Host", "") not in self.app.allowed_hosts:
             self.error(HTTPStatus.FORBIDDEN, f"Open this page as http://localhost:{self.app.port}")
             return False
         if self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none"):
@@ -961,7 +1059,11 @@ class Handler(BaseHTTPRequestHandler):
         server never answers; the Origin check is a second line.
         """
         origin = self.headers.get("Origin")
-        allowed = {f"http://{h}" for h in self.app.allowed_hosts}
+        remote = self.app.remote()
+        if self.through_proxy():
+            allowed = {f"https://{remote[0]}"} if remote else set()
+        else:
+            allowed = {f"http://{h}" for h in self.app.allowed_hosts}
         if self.headers.get("X-Minecraft-GUI") == "1" and (origin is None or origin in allowed):
             return True
         self.error(HTTPStatus.FORBIDDEN, "Requests must come from the page itself.")
@@ -1035,6 +1137,8 @@ class Handler(BaseHTTPRequestHandler):
         body = path.read_bytes()
         self.send_response(HTTPStatus.OK)
         kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if path.suffix == ".webmanifest":
+            kind = "application/manifest+json"
         self.send_header(
             "Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") else kind
         )
@@ -1231,10 +1335,84 @@ class Handler(BaseHTTPRequestHandler):
         self.start_job(name, f"New server {name}", args)
 
 
+def tailscale(*args: str) -> dict[str, Any]:
+    """A `tailscale ... --json` answer; {} if it has none."""
+    try:
+        result = subprocess.run(
+            ["tailscale", *args], capture_output=True, text=True, check=False, timeout=20
+        )
+        value = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def setup_phone(port: int, remote_file: Path = REMOTE_FILE) -> int:
+    """Have Tailscale pass the page to your own devices, and allow only your account.
+
+    `tailscale serve` gives this PC a private https address and hands requests for it to the
+    page on 127.0.0.1. Nothing is opened on the router, the network or the firewall.
+    """
+    if shutil.which("tailscale") is None:
+        print("Tailscale is not installed. Run these, then this again:", file=sys.stderr)
+        print("  sudo pacman -S tailscale", file=sys.stderr)
+        print("  sudo systemctl enable --now tailscaled", file=sys.stderr)
+        print("  sudo tailscale up --hostname=mc --operator=$USER", file=sys.stderr)
+        return 1
+    status = tailscale("status", "--json")
+    me = status.get("Self") or {}
+    host = str(me.get("DNSName") or "").rstrip(".")
+    user = (status.get("User") or {}).get(str(me.get("UserID"))) or {}
+    login = str(user.get("LoginName") or "")
+    if status.get("BackendState") != "Running" or not host or "@" not in login:
+        print("Tailscale is not signed in on this PC. Run this, then this again:", file=sys.stderr)
+        print("  sudo tailscale up --hostname=mc --operator=$USER", file=sys.stderr)
+        return 1
+    target = f"http://127.0.0.1:{port}"
+    web = (tailscale("serve", "status", "--json").get("Web") or {}).get(f"{host}:443") or {}
+    current = ((web.get("Handlers") or {}).get("/") or {}).get("Proxy")
+    # Ours: this page now, or as an earlier --setup-phone left it (perhaps on another port).
+    ours = current == target or (
+        remote_file.exists() and str(current).startswith("http://127.0.0.1:")
+    )
+    if web and not ours:
+        print(f"Tailscale already shows something else at https://{host}.", file=sys.stderr)
+        print("Look at it with: tailscale serve status", file=sys.stderr)
+        return 1
+    # Not captured: the first time, it prints a link for turning HTTPS on, and waits.
+    if subprocess.run(
+        ["tailscale", "serve", "--bg", "--https=443", target], check=False
+    ).returncode:
+        print("Error: tailscale serve failed (its message is above).", file=sys.stderr)
+        print("If it was refused: sudo tailscale set --operator=$USER", file=sys.stderr)
+        return 1
+    remote_file.parent.mkdir(parents=True, exist_ok=True)
+    remote_file.touch(mode=0o600)
+    remote_file.write_text(json.dumps({"host": host, "login": login}) + "\n")
+    print(f"\nOn your phone, with Tailscale on, open: https://{host}")
+    print(f"Only {login} can open it, and only over Tailscale.")
+    print("The page must be running: ./docker.sh gui --install-service keeps it on.")
+    return 0
+
+
+def stop_page(_signal: int, _frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="./docker.sh gui", description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        prog="./docker.sh gui",
+        description=__doc__.splitlines()[0],
+        epilog="--install-service runs it in the background, now and at every boot; "
+        "--remove-service stops that.",
+    )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="default 8765")
+    parser.add_argument(
+        "--setup-phone", action="store_true", help="let your own phone open it, over Tailscale"
+    )
     args = parser.parse_args()
+    if args.setup_phone:
+        return setup_phone(args.port)
 
     app = App(REPO_ROOT, args.port)
     Handler.app = app
@@ -1247,6 +1425,8 @@ def main() -> int:
     httpd.daemon_threads = True
     threading.Thread(target=app.collector.loop, daemon=True).start()
     threading.Thread(target=outside_loop, args=(app,), daemon=True).start()
+    # How systemd stops it: end like Ctrl+C, so the log processes are stopped too.
+    signal.signal(signal.SIGTERM, stop_page)
     print(f"Server page: http://localhost:{args.port}  (Ctrl+C to stop the page)", flush=True)
     try:
         httpd.serve_forever()

@@ -7,6 +7,13 @@
 #   ./docker.sh gui [--port 8765]
 #         A web page for all the servers at http://localhost:8765: status, players, CPU and
 #         RAM, backups, log and console, and the actions below. See gui/app.py.
+#   ./docker.sh gui --setup-phone
+#         Let your own phone open that page from anywhere, over Tailscale (a private VPN).
+#   ./docker.sh dns
+#         Keep the shared DNS name pointing at this network (scripts/dns-updater.sh).
+#   ./docker.sh {gui|dns} --install-service
+#   ./docker.sh {gui|dns} --remove-service
+#         Run it in the background, now and at every boot; or stop doing that.
 #   ./docker.sh <name> up [-d] [--no-restart]
 #         Start. Without -d, stay attached: the live log, and type server commands. Ctrl+C
 #         or "stop" shuts down with a backup; Ctrl+D or closing the window detaches and
@@ -57,7 +64,8 @@ usage() {
     local IFS='|'
     printf 'Usage: %s {%s} {%s} [options]\n' "$0" "${names[*]:-name}" "$commands"
     printf '       %s new <name> <instance> [--no-mods] [--ram 8G]\n' "$0"
-    printf '       %s gui [--port 8765]\n' "$0"
+    printf '       %s gui [--port 8765] [--install-service|--remove-service|--setup-phone]\n' "$0"
+    printf '       %s dns [--install-service|--remove-service]\n' "$0"
     printf 'See the comments at the top of %s for what each command does.\n' "$0"
 }
 
@@ -65,9 +73,8 @@ if [[ "${1:-}" == new ]]; then
     shift
     exec python3 -I "$repo_root/scripts/new-server.py" "$@"
 fi
-if [[ "${1:-}" == gui ]]; then
-    shift
-    exec python3 -I "$repo_root/gui/app.py" "$@"
+if [[ "${1:-}" == gui || "${1:-}" == dns ]]; then
+    exec "$repo_root/scripts/background.sh" "$@"
 fi
 if [[ $# -lt 2 ]]; then
     usage >&2

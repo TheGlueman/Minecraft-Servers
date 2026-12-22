@@ -1,0 +1,14 @@
+# Installed by ./docker.sh gui --install-service, which fills in @REPO@ and @PORT@.
+[Unit]
+Description=Web page for the Docker Minecraft servers
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 -I "@REPO@/gui/app.py" --port @PORT@
+Restart=on-failure
+RestartSec=10
+# Only the page itself is stopped: a backup, restore or shutdown it started carries on.
+KillMode=process
+
+[Install]
+WantedBy=default.target

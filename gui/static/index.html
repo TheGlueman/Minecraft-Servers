@@ -2,12 +2,19 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
     <title>Minecraft Servers</title>
     <link rel="stylesheet" href="/static/style.css" />
-    <link
-      rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2340a060'/%3E%3Crect x='3' y='3' width='4' height='4' fill='%23153'/%3E%3Crect x='9' y='3' width='4' height='4' fill='%23153'/%3E%3Crect x='6' y='7' width='4' height='5' fill='%23153'/%3E%3C/svg%3E"
+    <link rel="icon" href="/static/icon-192.png" />
+    <link rel="manifest" href="/static/manifest.webmanifest" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta
+      name="theme-color"
+      content="#1c1f24"
+      media="(prefers-color-scheme: dark)"
     />
   </head>
   <body>
@@ -18,6 +25,10 @@
         New server
       </button>
     </header>
+
+    <p id="offline" class="offline" role="status" hidden>
+      Can't reach the PC. This is the last update; trying again…
+    </p>
 
     <main id="main"></main>
 
