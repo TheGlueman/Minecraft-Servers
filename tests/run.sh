@@ -4,7 +4,7 @@
 #
 # Fast tests: the backup pruning and hook scripts, docker.sh's argument and server.conf
 # checks, the background services, the DNS updater, the server.properties secrets filter, sync-mods.py,
-# new-server.py and the server page (gui/app.py). None of them touch the real servers or
+# new-server.py and the server page (gui/). None of them touch the real servers or
 # services. (shellcheck and the formatters run in pre-commit: see
 # .pre-commit-config.yaml.) The end-to-end test runs a throwaway copy of emily-server; see
 # tests/e2e_docker.sh.

@@ -164,10 +164,10 @@ the same two options.
 
 It is a systemd user service, `~/.config/systemd/user/minecraft-gui.service`, made from
 `scripts/systemd/minecraft-gui.service` with this folder's path filled in. If you move
-this folder, remove the service and install it again. After changing `gui/app.py`:
-`systemctl --user restart minecraft-gui`. Stopping or restarting it never interrupts a
-backup, restore or shutdown it had started; only that action's output is lost from the
-page. Its messages: `journalctl --user -u minecraft-gui`.
+this folder, remove the service and install it again. After changing any of the
+`gui/*.py` files: `systemctl --user restart minecraft-gui`. Stopping or restarting it
+never interrupts a backup, restore or shutdown it had started; only that action's output
+is lost from the page. Its messages: `journalctl --user -u minecraft-gui`.
 
 #### On your phone, from anywhere
 
@@ -249,7 +249,8 @@ fill it in, put the server's files in `docker/servers/<name>/data/`, then
 ```bash
 Minecraft-Servers/
 ├── docker.sh             runs the Docker servers: up, down, backup, logs, console... (see its top)
-├── gui/                  the server page (./docker.sh gui): app.py and static/ (the page)
+├── gui/                  the server page (./docker.sh gui): app.py lists its parts;
+│                         static/ is the page itself
 ├── scripts/              sync-mods.py, new-server.py, DNS updater, systemd units,
 │                         secret-filter.sh (keeps secrets in server.properties out of git)
 ├── tests/                tests/run.sh: checks for docker.sh, the backup hooks and sync-mods

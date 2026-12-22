@@ -1,4 +1,4 @@
-"""gui/app.py: reading status, RCON, the actions it runs, and the web API's guards.
+"""gui/: reading status, RCON, the actions it runs, and the web API's guards.
 
 Run with: python3 -I -m unittest discover -s tests -p 'test_*.py'   (or tests/run.sh)
 Everything runs against throwaway folders, a fake docker.sh and a fake RCON server on
@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import http.client
-import importlib.util
+import importlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -26,15 +27,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
+from urllib.request import urlopen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("gui_app", REPO_ROOT / "gui" / "app.py")
-if _spec is None or _spec.loader is None:
-    raise ImportError(f"cannot load {REPO_ROOT / 'gui' / 'app.py'}")
-# Loaded from a file path, so type checkers can't see its contents.
-gui: Any = importlib.util.module_from_spec(_spec)
-sys.modules["gui_app"] = gui
-_spec.loader.exec_module(gui)
+sys.path.insert(0, str(REPO_ROOT))
+# Loaded by name, once the path is set, so type checkers can't see its contents.
+gui: Any = importlib.import_module("gui")
+for _name in ("reading", "rcon", "status", "jobs", "outside", "phone", "web"):
+    importlib.import_module(f"gui.{_name}")
 
 FAKE_DOCKER_SH = """#!/usr/bin/env bash
 printf 'args: %s\\n' "$*"
@@ -154,28 +154,32 @@ class TestParsing(unittest.TestCase):
         }
         for reply, expected in cases.items():
             with self.subTest(reply=reply):
-                self.assertEqual(gui.parse_list(reply), expected)
+                self.assertEqual(gui.reading.parse_list(reply), expected)
 
     def test_sizes(self) -> None:
-        self.assertEqual(gui.parse_bytes("6.886GiB / 31.26GiB"), int(6.886 * 1024**3))
-        self.assertEqual(gui.parse_bytes("512MiB / 1GiB"), 512 * 1024**2)
-        self.assertEqual(gui.parse_bytes("12kB"), 12000)
-        self.assertIsNone(gui.parse_bytes("--"))
-        self.assertEqual(gui.ram_bytes("6G"), 6 * 1024**3)
-        self.assertEqual(gui.ram_bytes("6144M"), 6144 * 1024**2)
-        self.assertIsNone(gui.ram_bytes("6 gigs"))
+        self.assertEqual(gui.reading.parse_bytes("6.886GiB / 31.26GiB"), int(6.886 * 1024**3))
+        self.assertEqual(gui.reading.parse_bytes("512MiB / 1GiB"), 512 * 1024**2)
+        self.assertEqual(gui.reading.parse_bytes("12kB"), 12000)
+        self.assertIsNone(gui.reading.parse_bytes("--"))
+        self.assertEqual(gui.reading.ram_bytes("6G"), 6 * 1024**3)
+        self.assertEqual(gui.reading.ram_bytes("6144M"), 6144 * 1024**2)
+        self.assertIsNone(gui.reading.ram_bytes("6 gigs"))
 
     def test_loader(self) -> None:
-        self.assertEqual(gui.loader_of("fabric-server-mc.26.3-loader.0.19.5.jar", ""), "Fabric")
-        self.assertEqual(gui.loader_of("forge-1.7.10-10.13.4.1614-universal.jar", ""), "Forge")
         self.assertEqual(
-            gui.loader_of("server.jar", "# Pack (Minecraft 1.21.1, neoforge 21.1.5).\n"),
+            gui.reading.loader_of("fabric-server-mc.26.3-loader.0.19.5.jar", ""), "Fabric"
+        )
+        self.assertEqual(
+            gui.reading.loader_of("forge-1.7.10-10.13.4.1614-universal.jar", ""), "Forge"
+        )
+        self.assertEqual(
+            gui.reading.loader_of("server.jar", "# Pack (Minecraft 1.21.1, neoforge 21.1.5).\n"),
             "NeoForge",
         )
         self.assertEqual(
-            gui.loader_of("server.jar", "# Pack (Minecraft 1.21.1, vanilla).\n"), "Vanilla"
+            gui.reading.loader_of("server.jar", "# Pack (Minecraft 1.21.1, vanilla).\n"), "Vanilla"
         )
-        self.assertEqual(gui.loader_of("server.jar", ""), "Vanilla")
+        self.assertEqual(gui.reading.loader_of("server.jar", ""), "Vanilla")
 
     def test_docker_state(self) -> None:
         def inspect(status: str, exit_code: int = 0, health: str | None = None) -> dict:
@@ -184,21 +188,25 @@ class TestParsing(unittest.TestCase):
                 state["Health"] = {"Status": health}
             return {"State": state}
 
-        self.assertEqual(gui.docker_state(None), "stopped")
-        self.assertEqual(gui.docker_state(inspect("running", health="starting")), "starting")
-        self.assertEqual(gui.docker_state(inspect("running", health="healthy")), "running")
-        self.assertEqual(gui.docker_state(inspect("running", health="unhealthy")), "unhealthy")
-        self.assertEqual(gui.docker_state(inspect("restarting")), "restarting")
-        self.assertEqual(gui.docker_state(inspect("exited", 0)), "stopped")
-        self.assertEqual(gui.docker_state(inspect("exited", 143)), "stopped")
-        self.assertEqual(gui.docker_state(inspect("exited", 1)), "crashed")
+        self.assertEqual(gui.reading.docker_state(None), "stopped")
+        self.assertEqual(
+            gui.reading.docker_state(inspect("running", health="starting")), "starting"
+        )
+        self.assertEqual(gui.reading.docker_state(inspect("running", health="healthy")), "running")
+        self.assertEqual(
+            gui.reading.docker_state(inspect("running", health="unhealthy")), "unhealthy"
+        )
+        self.assertEqual(gui.reading.docker_state(inspect("restarting")), "restarting")
+        self.assertEqual(gui.reading.docker_state(inspect("exited", 0)), "stopped")
+        self.assertEqual(gui.reading.docker_state(inspect("exited", 143)), "stopped")
+        self.assertEqual(gui.reading.docker_state(inspect("exited", 1)), "crashed")
 
     def test_times_and_text(self) -> None:
         self.assertAlmostEqual(
-            gui.parse_time("2026-12-19T16:49:39.098181569Z"), 1797698979.098181, places=3
+            gui.reading.parse_time("2026-12-19T16:49:39.098181569Z"), 1797698979.098181, places=3
         )
-        self.assertIsNone(gui.parse_time("0001-01-01T00:00:00Z"))
-        self.assertEqual(gui.clean("\x1b[32mDone\x1b[0m §aok\r"), "Done ok")
+        self.assertIsNone(gui.reading.parse_time("0001-01-01T00:00:00Z"))
+        self.assertEqual(gui.reading.clean("\x1b[32mDone\x1b[0m §aok\r"), "Done ok")
 
     def test_backups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +219,7 @@ class TestParsing(unittest.TestCase):
                 ("notes.txt", 1),
             ]:
                 (folder / name).write_bytes(b"x" * size)
-            found = gui.list_backups(folder)
+            found = gui.reading.list_backups(folder)
         self.assertEqual(found["shutdown"]["count"], 2)
         self.assertEqual(found["shutdown"]["newest"], "s-20261102-010000-shutdown.tar.gz")
         self.assertEqual(found["shutdown"]["newest_time"], "2026-11-02T01:00:00")
@@ -235,16 +243,16 @@ class TestParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / "dns.env"
             env.write_text("DNS_UPDATE_URL=https://x/?secret\nDNS_HOSTNAME='play.example.org'\n")
-            self.assertEqual(gui.dns_hostname(env), "play.example.org")
+            self.assertEqual(gui.outside.dns_hostname(env), "play.example.org")
             env.write_text("DNS_HOSTNAME=$(rm -rf ~)\n")
-            self.assertIsNone(gui.dns_hostname(env))
-            self.assertIsNone(gui.dns_hostname(Path(tmp) / "missing.env"))
+            self.assertIsNone(gui.outside.dns_hostname(env))
+            self.assertIsNone(gui.outside.dns_hostname(Path(tmp) / "missing.env"))
 
     def test_conf_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "server.conf"
             conf.write_text('NAME=a\nRAM_ALLOCATION=6G\nPROFILE_DIR="$HOME/x"\nJAVA_ARGS=(-Xfoo)\n')
-            values = gui.conf_values(conf)
+            values = gui.reading.conf_values(conf)
         self.assertEqual(values["NAME"], "a")
         self.assertEqual(values["RAM_ALLOCATION"], "6G")
         self.assertEqual(values["PROFILE_DIR"], f"{Path.home()}/x")
@@ -295,7 +303,7 @@ class TestSetupPhone(unittest.TestCase):
     def run_setup(self, port: int = 8765) -> tuple[int, str]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = gui.setup_phone(port, self.remote)
+            code = gui.phone.setup_phone(port, self.remote)
         return code, out.getvalue()
 
     def test_sets_it_up(self) -> None:
@@ -340,7 +348,7 @@ class TestCollector(unittest.TestCase):
             conf = repo.root / "docker" / "servers" / "test-one" / "server.conf"
             good = conf.read_text()
             conf.write_text("exit 1\n")
-            collector = gui.Collector(repo.root)
+            collector = gui.status.Collector(repo.root)
             collector.find_servers()
             self.assertEqual(collector.servers["test-one"].conf, {})
             conf.write_text(good)
@@ -356,7 +364,7 @@ class TestOutside(unittest.TestCase):
     """The check from the internet, with the web services and DNS faked."""
 
     def setUp(self) -> None:
-        self.saved = {n: getattr(gui, n) for n in ("fetch", "resolve", "dns_hostname")}
+        self.saved = {n: getattr(gui.outside, n) for n in ("fetch", "resolve", "dns_hostname")}
         self.asked: list[str] = []
         self.reply: dict[str, Any] = {
             "online": True,
@@ -367,21 +375,21 @@ class TestOutside(unittest.TestCase):
 
         def fetch(url: str, timeout: float = 20) -> str:
             self.asked.append(url)
-            if url == gui.PUBLIC_IP_SERVICE:
+            if url == gui.outside.PUBLIC_IP_SERVICE:
                 return "203.0.113.5\n"
             return json.dumps(self.reply)
 
-        gui.fetch = fetch
-        gui.resolve = lambda host: self.dns
-        gui.dns_hostname = lambda path=None: "play.example.org"
+        gui.outside.fetch = fetch
+        gui.outside.resolve = lambda host: self.dns
+        gui.outside.dns_hostname = lambda path=None: "play.example.org"
 
     def tearDown(self) -> None:
         for name, value in self.saved.items():
-            setattr(gui, name, value)
+            setattr(gui.outside, name, value)
 
     def test_reachable(self) -> None:
-        result = gui.check_outside(25565)
-        self.assertEqual(self.asked[-1], gui.STATUS_SERVICE + "play.example.org:25565")
+        result = gui.outside.check_outside(25565)
+        self.assertEqual(self.asked[-1], gui.outside.STATUS_SERVICE + "play.example.org:25565")
         self.assertTrue(result["online"])
         self.assertEqual(
             (result["version"], result["players"], result["max_players"]), ("1.7.10", 2, 20)
@@ -391,14 +399,14 @@ class TestOutside(unittest.TestCase):
     def test_not_reachable_and_dns_behind(self) -> None:
         self.reply = {"online": False, "debug": {"cachehit": True, "cachetime": 1000}}
         self.dns = ["198.51.100.1"]
-        result = gui.check_outside(25565)
+        result = gui.outside.check_outside(25565)
         self.assertFalse(result["online"])
         self.assertTrue(result["dns_mismatch"])
         self.assertEqual(result["measured"], 1000)
 
     def test_no_dns_name_tests_the_public_ip(self) -> None:
-        gui.dns_hostname = lambda path=None: None
-        result = gui.check_outside(25566)
+        gui.outside.dns_hostname = lambda path=None: None
+        result = gui.outside.check_outside(25566)
         self.assertEqual(result["address"], "203.0.113.5:25566")
         self.assertNotIn("dns_mismatch", result)
 
@@ -406,20 +414,20 @@ class TestOutside(unittest.TestCase):
         def broken(url: str, timeout: float = 20) -> str:
             raise OSError("no route")
 
-        gui.fetch = broken
-        result = gui.check_outside(25565)
+        gui.outside.fetch = broken
+        result = gui.outside.check_outside(25565)
         self.assertIn("could not be asked", result["error"])
-        gui.dns_hostname = lambda path=None: None
-        self.assertIn("public IP", gui.check_outside(25565)["error"])
+        gui.outside.dns_hostname = lambda path=None: None
+        self.assertIn("public IP", gui.outside.check_outside(25565)["error"])
 
     def test_due_once_an_hour(self) -> None:
-        outside = gui.Outside()
+        outside = gui.outside.Outside()
         self.assertTrue(outside.due("a"))
         self.assertTrue(outside.start("a", 25565))
         wait_for(lambda: not outside.view("a")["checking"])
         self.assertTrue(outside.view("a")["last"]["online"])
         self.assertFalse(outside.due("a"))
-        outside.results["a"]["checked"] -= gui.OUTSIDE_SECONDS
+        outside.results["a"]["checked"] -= gui.outside.OUTSIDE_SECONDS
         self.assertTrue(outside.due("a"))
 
 
@@ -431,7 +439,7 @@ class TestRcon(unittest.TestCase):
         self.server.close()
 
     def test_one_connection_for_many_commands(self) -> None:
-        client = gui.Rcon(self.server.port, "pw")
+        client = gui.rcon.Rcon(self.server.port, "pw")
         self.assertEqual(
             client.command("list"), "There are 2 of a max of 8 players online: Alex, Sam"
         )
@@ -440,7 +448,7 @@ class TestRcon(unittest.TestCase):
         client.close()
 
     def test_reconnects_when_the_link_drops(self) -> None:
-        client = gui.Rcon(self.server.port, "pw")
+        client = gui.rcon.Rcon(self.server.port, "pw")
         client.command("list")
         self.server.drop_clients()
         self.assertEqual(client.command("say again"), "echo say again")
@@ -448,7 +456,7 @@ class TestRcon(unittest.TestCase):
         client.close()
 
     def test_wrong_password(self) -> None:
-        client = gui.Rcon(self.server.port, "nope")
+        client = gui.rcon.Rcon(self.server.port, "nope")
         with self.assertRaises(PermissionError):
             client.command("list")
 
@@ -456,7 +464,7 @@ class TestRcon(unittest.TestCase):
         port = self.server.port
         self.server.close()
         with self.assertRaises(OSError):
-            gui.Rcon(port, "pw", timeout=1).command("list")
+            gui.rcon.Rcon(port, "pw", timeout=1).command("list")
 
 
 class FakeRepo:
@@ -484,7 +492,9 @@ class TestJobs(unittest.TestCase):
     def setUp(self) -> None:
         self.repo = FakeRepo()
         self.done = threading.Event()
-        self.jobs = gui.Jobs(self.repo.root / "docker.sh", self.done.set, self.repo.root / "locks")
+        self.jobs = gui.jobs.Jobs(
+            self.repo.root / "docker.sh", self.done.set, self.repo.root / "locks"
+        )
 
     def tearDown(self) -> None:
         self.repo.cleanup()
@@ -511,7 +521,7 @@ class TestJobs(unittest.TestCase):
     def test_one_action_at_a_time_per_server(self) -> None:
         job = self.jobs.start("test-one", "Stop", ["test-one", "down"])
         wait_for(lambda: self.jobs.get(job.id).cancellable)
-        with self.assertRaises(gui.BusyError):
+        with self.assertRaises(gui.jobs.BusyError):
             self.jobs.start("test-one", "Start", ["test-one", "up", "-d"])
         other = self.finished(self.jobs.start("other", "Start", ["other", "up", "-d"]))
         self.assertEqual(other.returncode, 0)
@@ -528,8 +538,8 @@ class TestJobs(unittest.TestCase):
         self.assertFalse(self.jobs.cancel(job.id))
 
     def test_cancel_closes_before_the_warning_ends(self) -> None:
-        old = gui.CANCEL_SECONDS
-        gui.CANCEL_SECONDS = 0.3
+        old = gui.jobs.CANCEL_SECONDS
+        gui.jobs.CANCEL_SECONDS = 0.3
         try:
             job = self.jobs.start("test-one", "Stop", ["test-one", "down"])
             wait_for(lambda: self.jobs.get(job.id).cancellable)
@@ -537,7 +547,7 @@ class TestJobs(unittest.TestCase):
             self.assertFalse(self.jobs.get(job.id).cancellable)
             self.assertFalse(self.jobs.cancel(job.id))
         finally:
-            gui.CANCEL_SECONDS = old
+            gui.jobs.CANCEL_SECONDS = old
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(job.process.pid, signal.SIGKILL)
             self.finished(job)
@@ -550,18 +560,17 @@ class TestJobs(unittest.TestCase):
             f"touch '{marker}'\n"
         )
         page = (
-            "import importlib.util, os, sys, time\nfrom pathlib import Path\n"
-            "spec = importlib.util.spec_from_file_location('g', sys.argv[1])\n"
-            "g = importlib.util.module_from_spec(spec); sys.modules['g'] = g\n"
-            "spec.loader.exec_module(g)\nroot = Path(sys.argv[2])\n"
-            "jobs = g.Jobs(root / 'docker.sh', print, root / 'locks')\n"
+            "import os, sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+            "from gui.jobs import Jobs\nroot = Path(sys.argv[2])\n"
+            "jobs = Jobs(root / 'docker.sh', print, root / 'locks')\n"
             "job = jobs.start('test-one', 'Restore', ['test-one'])\n"
             "while not job.lines: time.sleep(0.01)\nos._exit(0)\n"
         )
-        app = str(REPO_ROOT / "gui" / "app.py")
-        subprocess.run([sys.executable, "-B", "-c", page, app, str(self.repo.root)], check=True)
+        subprocess.run(
+            [sys.executable, "-B", "-c", page, str(REPO_ROOT), str(self.repo.root)], check=True
+        )
         self.assertFalse(marker.exists())
-        with self.assertRaisesRegex(gui.BusyError, "before the page was restarted"):
+        with self.assertRaisesRegex(gui.jobs.BusyError, "before the page was restarted"):
             self.jobs.start("test-one", "Start", ["test-one"])
         self.assertIsNone(self.jobs.busy("test-one"))
         wait_for(marker.exists)
@@ -587,14 +596,14 @@ class TestWeb(unittest.TestCase):
         self.repo = FakeRepo()
 
         # A subclass per test, given its app once the port (picked by the system) is known.
-        class Handler(gui.Handler):
+        class Handler(gui.web.Handler):
             pass
 
-        # gui is loaded from a file path (typed Any), so say what the class is.
+        # gui is imported by name (typed Any), so say what the class is.
         handler = cast("type[BaseHTTPRequestHandler]", Handler)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = self.httpd.server_address[1]
-        app = gui.App(self.repo.root, self.port, self.repo.root / "locks")
+        app = gui.web.App(self.repo.root, self.port, self.repo.root / "locks")
         app.collector.find_servers()
         Handler.app = app
         self.app = app
@@ -630,10 +639,27 @@ class TestWeb(unittest.TestCase):
         status, body = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("<title>Minecraft Servers</title>", body)
-        self.assertEqual(self.request("GET", "/static/app.js")[0], 200)
         self.assertEqual(self.request("GET", "/static/..%2fapp.py")[0], 404)
         self.assertEqual(self.request("GET", "/static/../app.py")[0], 404)
         self.assertEqual(self.request("GET", "/nope")[0], 404)
+
+    def test_the_page_can_load_every_script(self) -> None:
+        """Browsers refuse a module that is missing or not sent as JavaScript."""
+        _, page = self.request("GET", "/")
+        waiting = re.findall(r'<script type="module" src="/static/([^"]+)"', page)
+        self.assertEqual(waiting, ["app.js"])
+        loaded = set()
+        while waiting:
+            name = waiting.pop()
+            if name in loaded:
+                continue
+            loaded.add(name)
+            with urlopen(f"http://localhost:{self.port}/static/{name}", timeout=10) as response:
+                self.assertIn("text/javascript", response.headers["Content-Type"])
+                script = response.read().decode()
+            waiting += re.findall(r'from "\./([^"]+)"', script)
+        files = {p.name for p in (REPO_ROOT / "gui" / "static").glob("*.js")}
+        self.assertEqual(loaded, files)
 
     def test_only_localhost_names(self) -> None:
         status, _ = self.request("GET", "/api/state", headers={"Host": f"evil.example:{self.port}"})
