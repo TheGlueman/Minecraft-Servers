@@ -305,7 +305,7 @@ def java_image(java: int) -> str:
 
 
 def free_ports() -> tuple[int, int]:
-    """The next game and RCON ports no other Docker server uses (legacy is ignored)."""
+    """The next game and RCON ports no other server uses."""
     used = set(RESERVED_PORTS)
     for conf in docker_confs():
         for value in conf_values(conf, ["GAME_PORT", "RCON_PORT"]).values():
@@ -322,7 +322,7 @@ def free_ports() -> tuple[int, int]:
 
 
 def port_busy(port: int) -> bool:
-    """Something on this PC already listens on the port (another program, a legacy server)."""
+    """Something on this PC already listens on the port (another program)."""
     with socket.socket() as probe:
         try:
             probe.bind(("", port))

@@ -37,12 +37,15 @@ check "no backups of a kind is fine" eq "$?$out" 0
 "$prune" "$dir" 50 auto >/dev/null
 check "fewer than KEEP deletes nothing" eq "$(find "$dir" -name '*-auto.tar.gz' | wc -l)" 10
 
+# No file name expansion, or "a*" would become the name of a folder here.
+set -f
 for bad in "0 auto" "abc auto" "-1 auto" "10 Auto" "10 ../x" "10 a*"; do
     # Unquoted on purpose: "$bad" holds both arguments, KEEP and KIND, to be split.
     # shellcheck disable=SC2086
     "$prune" "$dir" $bad >/dev/null 2>&1
     check "rejects KEEP/KIND '$bad'" eq "$?" 2
 done
+set +f
 "$prune" "$dir" >/dev/null 2>&1
 check "rejects missing arguments" test $? -ne 0
 check "nothing deleted by rejected calls" eq "$(find "$dir" -name '*-auto.tar.gz' | wc -l)" 10

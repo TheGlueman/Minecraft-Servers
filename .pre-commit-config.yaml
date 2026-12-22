@@ -10,9 +10,9 @@
 # changes, git add them and commit again.
 
 # Paths no hook touches, as a regex (per repo: generated, vendored or archived files).
-# legacy/ is the archived run.sh setup; docker/servers/*/data/ holds files Minecraft and
+# archive/ is the archived run.sh setup; docker/servers/*/data/ holds files Minecraft and
 # its mods write (configs, mods.txt, ops.json, ...).
-exclude: ^(legacy/|docker/servers/[^/]+/data/)
+exclude: ^(archive/|docker/servers/[^/]+/data/)
 
 repos:
   # pre-commit's own check that every exclude pattern still matches something.

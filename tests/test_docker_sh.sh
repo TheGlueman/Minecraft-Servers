@@ -125,7 +125,7 @@ printf 'motd=x\nserver-port=25601\n' >"$repo/docker/servers/selftest-t1/data/ser
 ds selftest-t1 status
 check "SERVER_PORT comes from server.properties" contains "$(cat "$tmp/docker-env")" "SERVER_PORT=25601 "
 
-# Something already listening on the game port (e.g. the legacy server): up says so.
+# Something already listening on the game port (e.g. another server): up says so.
 python3 -I -c 'import socket, time
 s = socket.socket(); s.bind(("127.0.0.1", 25590)); s.listen(); time.sleep(30)' &
 listener=$!

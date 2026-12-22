@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attached server console for docker.sh: the live log plus typed commands, like run.sh.
+"""Attached server console for docker.sh: the live log plus typed commands.
 
     console.py CONTAINER_ID {all|tail|none}
 

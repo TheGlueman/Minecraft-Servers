@@ -2,7 +2,7 @@
 # The server's files (world, mods, jar, server.properties, ...) go in
 # docker/servers/<name>/data/; its backups are made in docker/servers/<name>/backups/.
 # Everything not set here is shared by all servers in docker/compose.yaml.
-# Like the run.sh servers' server.conf, this is trusted Bash that the scripts source.
+# This is trusted Bash that the scripts source.
 
 # Must match the folder name; used with docker.sh and as the backup file prefix.
 NAME=example

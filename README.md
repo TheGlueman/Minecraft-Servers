@@ -2,8 +2,7 @@
 
 Modded Minecraft servers in Docker, each made from a Modrinth or CurseForge instance and
 run with one script, `./docker.sh`: a live console, clean shutdowns, daily and shutdown
-backups, crash restarts and mod sync from the launcher. (The two original servers also
-still run with the legacy `run.sh` scripts in `legacy/`.)
+backups, crash restarts and mod sync from the launcher.
 
 ## What you need
 
@@ -61,57 +60,21 @@ All the commands (`down`, `backup`, `restart`, `status`, `sync`, ...) are in
 are this repo's own servers (settings only; worlds aren't in git): delete them from
 `docker/servers/` if you don't want them.
 
-## This PC's servers
-
-The originals run with the legacy `run.sh` scripts in `legacy/`; Docker copies of both
-run through `./docker.sh`.
-
-| Server | Folder | Loader | Java | Port | Connect with |
-| --- | --- | --- | --- | --- | --- |
-| Emily | `legacy/Emily-Server/` | Fabric 26.3 | 25 | 25566 | `TFSMinecraft.chickenkiller.com:25566` |
-| HBM Space | `legacy/HBM-Space-Server-3/` | Forge 1.7.10 | 8 | 25565 | `TFSMinecraft.chickenkiller.com` |
-
-## Servers started with run.sh (Emily, HBM)
-
-The server runs in your terminal, so that window is both the log and the console.
-
-| To | Do this |
-| --- | --- |
-| Start | `./legacy/scripts/run.sh emily` (or `hbm`) |
-| See the logs | Watch that terminal, or `tail -f legacy/Emily-Server/logs/latest.log` from elsewhere |
-| Run a console command | Type it into that terminal, without a `/` (e.g. `list`, `say hi`) |
-| Shut down | Type `stop`, or press Ctrl+C. It saves, stops, then backs up the world |
-| Back up | Happens on every shutdown you ask for (never after a crash). For a stopped server: `./legacy/scripts/backup.sh legacy/Emily-Server` |
-
-Other options:
-
-```sh
-./legacy/scripts/run.sh emily --check       # check Java and the JAR without starting
-./legacy/scripts/run.sh emily --no-backup   # don't back up when it stops
-./scripts/sync-mods.py emily --dry-run      # what a mod/config sync would change
-./scripts/sync-mods.py emily                # sync mods and configs from the client profile
-```
-
-See [legacy/README.md](legacy/README.md) for the run.sh scripts and
-[scripts/README.md](scripts/README.md) for mod sync and the DNS updater setup.
-
 ## Docker servers
 
-Docker copies of both servers use the same ports as the legacy ones, so players join
-at the same addresses. Run either the legacy or the Docker copy of a server, never both
-(the second one can't get the port). The real `legacy/Emily-Server/` and
-`legacy/HBM-Space-Server-3/` are untouched.
-
-| Name | Copy of | Join at (here) | Join at (players) |
+| Name | Server | Join at (here) | Join at (players) |
 | --- | --- | --- | --- |
 | `emily-server` | Emily (Fabric 26.3, Java 25) | `localhost:25566` | `TFSMinecraft.chickenkiller.com:25566` |
 | `hbm-server` | HBM Space (Forge 1.7.10, Java 8) | `localhost:25565` | `TFSMinecraft.chickenkiller.com` |
+
+The originals these were copied from are in `archive/`, with the scripts that run them:
+see [archive/README.md](archive/README.md).
 
 Everything goes through `docker.sh` in the repo root: `./docker.sh <name> <command>`.
 
 | To | Do this |
 | --- | --- |
-| Start | `./docker.sh emily-server up`: shows the live log, and you type server commands into it, like `run.sh` |
+| Start | `./docker.sh emily-server up`: shows the live log, and you type server commands into it |
 | Start in the background | `./docker.sh emily-server up -d` |
 | Shut down | Ctrl+C or type `stop` in the `up` view, or `./docker.sh emily-server down`: warns players 10 seconds ahead (only if anyone is on; Ctrl+C again cancels), stops, then makes a full backup |
 | Leave it running | Ctrl+D in the `up` view, or just close the window |
@@ -287,7 +250,7 @@ fill it in, put the server's files in `docker/servers/<name>/data/`, then
 Minecraft-Servers/
 ├── docker.sh             runs the Docker servers: up, down, backup, logs, console... (see its top)
 ├── gui/                  the server page (./docker.sh gui): app.py and static/ (the page)
-├── scripts/              shared by both setups: sync-mods.py, DNS updater + systemd unit,
+├── scripts/              sync-mods.py, new-server.py, DNS updater, systemd units,
 │                         secret-filter.sh (keeps secrets in server.properties out of git)
 ├── tests/                tests/run.sh: checks for docker.sh, the backup hooks and sync-mods
 ├── docker/
@@ -298,18 +261,7 @@ Minecraft-Servers/
 │   └── servers/          one folder per server: server.conf, data/, backups/
 │       ├── emily-server/
 │       └── hbm-server/
-└── legacy/               the original servers and the run.sh scripts that run them
-    ├── scripts/          run.sh, server.sh, backup.sh, lib/servers.sh
-    ├── Emily-Server/
-    │   ├── server.conf   Java path, JAR, RAM, extra JVM flags, backup settings
-    │   ├── server.properties
-    │   ├── config/       mod configs
-    │   ├── mods/         mod jars (not in git; see mods.txt)
-    │   ├── world/        (not in git)
-    │   └── backups/      world backups, cleared by hand (not in git)
-    └── HBM-Space-Server-3/  same layout, plus server-scripts/: backup.sh and
-                          DNS-updater.sh wrappers that call the scripts above,
-                          and the old sync_server_mods.py (to be archived)
+└── archive/              the original servers from before Docker, and their own scripts
 ```
 
 ## Tests
@@ -349,10 +301,3 @@ history. `sync-mods.py` rewrites it after every sync.
 Keep the repo private: `ops.json` and `whitelist.json` contain player names and
 UUIDs. The DNS update token lives in `~/.config/minecraft-servers/dns.env`,
 outside this folder.
-
-## Adding a run.sh server (legacy)
-
-New servers go in Docker: see [Quick setup](#quick-setup). For another run.sh server:
-
-1. Create its folder with a `server.conf` (copy an existing one and change `NAME=`).
-2. Add a block for it in `.gitignore`.

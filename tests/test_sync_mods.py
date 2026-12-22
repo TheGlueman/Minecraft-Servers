@@ -174,24 +174,20 @@ class FindServers(TempDirTest):
         sync.REPO_ROOT = self._old_root
         super().tearDown()
 
-    def test_legacy_and_docker_servers(self) -> None:
-        self.conf("legacy/Old-Server", "Old")
-        self.conf("docker/servers/new-server", "new-server")
+    def test_finds_docker_servers(self) -> None:
+        self.conf("docker/servers/my-server", "My-Server")
         self.conf("docker/old-layout", "ignored-too")
-        self.conf("not-a-server-place/x", "ignored")
+        self.conf("archive/Old-Server", "ignored")
         servers = sync.find_servers()
-        self.assertEqual(sorted(servers), ["new-server", "old"])
-        self.assertEqual(servers["old"].root, self.root / "legacy/Old-Server")
-        self.assertEqual(servers["new-server"].root, self.root / "docker/servers/new-server/data")
-        self.assertEqual(
-            servers["new-server"].backup_dir, self.root / "docker/servers/new-server/backups"
-        )
-        self.assertEqual(servers["old"].backup_dir, self.root / "legacy/Old-Server/backups")
-        self.assertEqual(servers["old"].exclude, ["one", "two words"])
-        self.assertEqual(servers["old"].config_skip, [])
+        self.assertEqual(sorted(servers), ["my-server"])
+        server = servers["my-server"]
+        self.assertEqual(server.root, self.root / "docker/servers/my-server/data")
+        self.assertEqual(server.backup_dir, self.root / "docker/servers/my-server/backups")
+        self.assertEqual(server.exclude, ["one", "two words"])
+        self.assertEqual(server.config_skip, [])
 
     def test_duplicate_names_stop(self) -> None:
-        self.conf("legacy/A", "same")
+        self.conf("docker/servers/a", "same")
         self.conf("docker/servers/same", "Same")
         with self.assertRaises(SystemExit):
             sync.find_servers()

@@ -65,7 +65,7 @@ class Fakes(unittest.TestCase):
         self.home = self.root / "home"
         self.modrinth = self.home / "modrinth" / "profiles"
         self.curseforge = self.home / "curseforge" / "Instances"
-        for folder in (self.servers, self.repo / "legacy", self.modrinth, self.curseforge):
+        for folder in (self.servers, self.modrinth, self.curseforge):
             folder.mkdir(parents=True)
         self.write_server("existing", game=25567, rcon=25576, image="java21@sha256:aaa")
 
@@ -350,10 +350,6 @@ class JavaAndPorts(Fakes):
 
     def test_ports_skip_used_and_test_ports(self) -> None:
         self.write_server("second", game=25568, rcon=25577, image="java8@sha256:b")
-        self.assertEqual(ns.free_ports(), (25569, 25578))
-        # Legacy servers are never counted.
-        (self.repo / "legacy" / "Old").mkdir()
-        (self.repo / "legacy" / "Old" / "server.conf").write_text("GAME_PORT=25569\n")
         self.assertEqual(ns.free_ports(), (25569, 25578))
         # Ports something else on this PC already uses are skipped.
         self.busy_ports = {25569, 25578}

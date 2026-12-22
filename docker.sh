@@ -99,8 +99,8 @@ if [[ "|$commands|" != *"|$action|"* ]]; then
     exit 2
 fi
 
-# The server's settings (trusted Bash, like the run.sh servers' server.conf), passed to the
-# shared docker/compose.yaml as environment variables.
+# The server's settings (trusted Bash), passed to the shared docker/compose.yaml as
+# environment variables.
 # Each server has its own server.conf, so there is no one file for shellcheck to follow.
 # shellcheck source=/dev/null
 source "$conf_file" || exit 1
@@ -612,12 +612,12 @@ case "$action" in
             exit $?
         fi
         lock_server || exit 1
-        # Something else already has the game port: most likely the legacy copy of this
-        # server, which uses the same port. Say so rather than let Docker fail obscurely.
+        # Something else already has the game port, for example the archived copy of this
+        # server. Say so rather than let Docker fail obscurely.
         if (: <>"/dev/tcp/127.0.0.1/$GAME_PORT") 2>/dev/null; then
             printf 'Error: port %s is already in use on this PC, so %s cannot start.\n' \
                 "$GAME_PORT" "$name" >&2
-            printf 'Is the legacy (run.sh) copy of this server, or another server, running?\n' >&2
+            printf 'Is another server, or the archived copy of this one, running?\n' >&2
             exit 1
         fi
         compose up -d || exit 1

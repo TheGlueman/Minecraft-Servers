@@ -1,9 +1,8 @@
 # Shared Minecraft server scripts
 
-The scripts here are shared by the legacy run.sh servers (`legacy/`) and the Docker
-servers (`docker/`): mod sync, the DNS updater and the git filter that keeps secrets in
-`server.properties` out of git (`secret-filter.sh`, see the main README). The run.sh launch and backup
-scripts are in `legacy/scripts/` (see [legacy/README.md](../legacy/README.md)).
+Used by `docker.sh` and the Docker servers: mod sync, making a server, the DNS updater, the
+background services and the git filter that keeps secrets in `server.properties` out of git
+(`secret-filter.sh`, see the main README).
 
 ## Shared DNS updater
 
@@ -34,12 +33,11 @@ lingering for your account, so it runs without you logging in.
 
 ## Mod sync
 
-`./scripts/sync-mods.py emily` updates a server's mods and configs from its client
-profile. It finds servers by their `server.conf` NAME, in `legacy/*/` and
-`docker/servers/*/`; names must be unique. For the Docker servers (`./docker.sh
-emily-server sync`, or `sync-mods.py emily-server`) it works on their `data/` folder
-and puts its before-sync copy of mods/ and config/ in their `backups/` folder. The profile
-can be Modrinth, CurseForge or any launcher folder with `mods/` and `config/`:
+`./docker.sh emily-server sync` (it runs `scripts/sync-mods.py`) updates a server's mods
+and configs from its client profile. It finds servers by their `server.conf` NAME, in
+`docker/servers/*/`; names must be unique. It works on the server's `data/` folder and puts
+its before-sync copy of mods/ and config/ in its `backups/` folder. The profile can be
+Modrinth, CurseForge or any launcher folder with `mods/` and `config/`:
 
 - `PROFILE_DIR` in `server.conf` is the full path to the profile folder.
 - `SYNC_EXCLUDE=(...)` lists mods never to copy, matched against mod ID and file name.
