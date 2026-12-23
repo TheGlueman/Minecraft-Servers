@@ -154,6 +154,11 @@ case "\$*" in
         printf '{"services":{"mc":{"volumes":[{"target":"/data","source":"%s/data"}]},' "\$d"
         printf '"backups":{"volumes":[{"target":"/backups","source":"%s/backups"}]}}}' "\$d"
         ;;
+    # Makes the backup only while "backup-works" exists; exits 0 either way, like the image.
+    *" backup now")
+        [[ ! -f "$tmp/backup-works" ]] \\
+            || touch "$repo/docker/servers/selftest-t1/backups/selftest-t1-20260102-000000-manual.tar.gz"
+        ;;
     # Running only while the file "running" exists.
     *" ps -q mc") [[ -f "$tmp/running" ]] && echo id ;;
     "inspect -f {{.State.Running}} id") echo true ;;
@@ -193,6 +198,23 @@ exec 7>&-
 ds selftest-t1 up -d
 check "not busy any more: up works" eq "$rc" 0
 check "...and leaves the server free" flock -n "$lock" true
+# A live backup counts as made only when its file is there.
+touch "$tmp/running" "$repo/docker/servers/selftest-t1/backups/selftest-t1-20260101-000000-manual.tar.gz"
+ds selftest-t1 backup
+check "backup: none made, exit 1, says so" eq "$rc:$(contains "$out" "backup FAILED" && echo y)" "1:y"
+touch "$tmp/backup-works"
+ds selftest-t1 backup
+check "backup: made, exit 0" eq "$rc" 0
+check "...and says nothing of failing" not_contains "$out" "FAILED"
+# The same with backups/ linked to another disk.
+rm -f "$repo"/docker/servers/selftest-t1/backups/*-manual.tar.gz
+mv "$repo/docker/servers/selftest-t1/backups" "$tmp/other-disk"
+ln -s "$tmp/other-disk" "$repo/docker/servers/selftest-t1/backups"
+ds selftest-t1 backup
+check "backup: made in a linked backups folder, exit 0" eq "$rc" 0
+rm "$repo/docker/servers/selftest-t1/backups"
+mv "$tmp/other-disk" "$repo/docker/servers/selftest-t1/backups"
+rm -f "$tmp/running" "$tmp/backup-works" "$repo"/docker/servers/selftest-t1/backups/*-manual.tar.gz
 rm -f "$repo/docker/servers/selftest-t1/backups/$backup"
 printf '%s\n' "$fake_docker" >"$tmp/bin/docker"
 
@@ -240,6 +262,21 @@ if [[ -n "$real_docker" ]] && "$real_docker" compose version >/dev/null 2>&1; th
     check "undo: exit 0" eq "$rc" 0
     check "undo: no backup with --no-backup" eq "$(find "$backups" -name '*-prerestore.tar.gz' | wc -l)" 1
     check "undo: the newer world is back" eq "$(cat "$data/world/region/r.0.0.mca")" new-chunks
+    # A crash leaves SQLite's side files, which fit only the database they were made for.
+    crashed() {
+        echo dh-crashed >"$data/DistantHorizons.sqlite"
+        echo wal >"$data/DistantHorizons.sqlite-wal"
+        echo shm >"$data/DistantHorizons.sqlite-shm"
+    }
+    crashed
+    ds selftest-t1 restore "$(basename "$prerestore")" --no-backup
+    check "after a crash, full backup: its Distant Horizons" eq "$(cat "$data/DistantHorizons.sqlite")" dh-now
+    check "...without the crash's side files" eq "$(find "$data" -name 'DistantHorizons.sqlite-*' | wc -l)" 0
+    crashed
+    ds selftest-t1 restore "$old" --no-backup
+    check "after a crash, live backup: Distant Horizons kept as it is now" \
+        eq "$(cat "$data"/DistantHorizons.sqlite{,-wal,-shm} | xargs)" "dh-crashed wal shm"
+    ds selftest-t1 restore "$(basename "$prerestore")" --no-backup
     # A damaged backup changes nothing.
     head -c "$(($(stat -c %s "$backups/$old") / 2))" "$backups/$old" >"$backups/selftest-t1-20260102-000000-manual.tar.gz"
     ds selftest-t1 restore selftest-t1-20260102-000000-manual.tar.gz --no-backup

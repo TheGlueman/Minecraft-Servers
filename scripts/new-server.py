@@ -536,9 +536,12 @@ def server_conf(
         if version.loader == "vanilla"
         else (f"{version.loader} {version.loader_version}")
     )
+    # The name comes from the modpack. server.conf runs as Bash, so a line break in the name
+    # would end the comment it is in and make the rest of it a command.
+    title = "".join(c if c.isprintable() else " " for c in instance.name)
     admin_line = f"ADMIN_NAME={shlex.quote(admin)}" if admin else "#ADMIN_NAME=Alex"
     return f"""\
-# {instance.name} (Minecraft {version.mc_version}, {loader}).
+# {title} (Minecraft {version.mc_version}, {loader}).
 # Made by ./docker.sh new on {date.today().isoformat()} from the {instance.launcher} \
 instance {instance.path.name!r}.
 # Field meanings: docker/server.conf.example.

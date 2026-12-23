@@ -6,8 +6,10 @@ Everything happens in throwaway folders; the real servers and profiles are not r
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("sync_mods", REPO_ROOT / "scripts" / "sync-mods.py")
@@ -292,6 +295,53 @@ class Plan(TempDirTest):
             {k: (m.rel, m.version) for k, m in sync.read_mods(root / "mods").items()},
             {"new-mod": ("a.jar", "1"), "old-mod": ("z.jar", "2")},
         )
+
+    def test_a_kept_mod_with_the_same_file_name_stops_the_sync(self) -> None:
+        cases = {
+            # The server's own mod, and a mod that is unchanged but named otherwise there.
+            "own": ({"mod.jar": "new-mod"}, {"mod.jar": "own-mod"}, ["mod.jar"]),
+            "unchanged": ({"b.jar": "x", "a.jar": "y"}, {"a.jar": "x"}, ["a.jar"]),
+            "swapped": ({"a.jar": "x", "b.jar": "y"}, {"b.jar": "x", "a.jar": "y"}, []),
+        }
+        for case, (theirs, ours, clashes) in cases.items():
+            with self.subTest(case=case):
+                profile, root = self.root / f"{case}-profile", self.root / f"{case}-server"
+                for name, mod_id in theirs.items():
+                    # Only "swapped" has newer mods in the profile.
+                    version = "2" if case == "swapped" else "1"
+                    fabric_jar(profile / "mods" / name, mod_id, version)
+                for name, mod_id in ours.items():
+                    fabric_jar(root / "mods" / name, mod_id, "1")
+                before = {p.name: p.read_bytes() for p in (root / "mods").iterdir()}
+                server = sync.Server(case, root, root / "backups", "", profile, [], [])
+                self.assertEqual(sync.name_clashes(server, sync.build_plan(server)), clashes)
+                output = io.StringIO()
+                with (
+                    mock.patch.object(sync, "find_servers", return_value={case: server}),
+                    mock.patch.object(sync, "server_is_running", return_value=None),
+                    mock.patch.object(sys, "argv", ["sync-mods.py", case]),
+                    mock.patch("builtins.input", return_value="y"),
+                    contextlib.redirect_stdout(output),
+                    contextlib.redirect_stderr(output),
+                ):
+                    self.assertEqual(sync.main(), 1 if clashes else 0)
+                if clashes:
+                    self.assertIn("mods/" + clashes[0], output.getvalue())
+                    after = {p.name: p.read_bytes() for p in (root / "mods").iterdir()}
+                    self.assertEqual(after, before)
+
+    def test_two_files_of_one_mod_do_not_stop_the_sync(self) -> None:
+        for version in ("1", "2"):  # the server's b.jar is the same file, or older
+            with self.subTest(version=version):
+                profile = self.root / f"two-{version}-profile"
+                root = self.root / f"two-{version}-server"
+                fabric_jar(profile / "mods/a.jar", "one-mod", "1")
+                fabric_jar(profile / "mods/b.jar", "one-mod", version)
+                fabric_jar(root / "mods/b.jar", "one-mod", "1")
+                server = sync.Server("two", root, root / "backups", "", profile, ["a.jar"], [])
+                plan = sync.build_plan(server)
+                self.assertEqual([c.new.rel for c in plan.mod_changes], ["b.jar"])
+                self.assertEqual(sync.name_clashes(server, plan), [])
 
     def test_backup_current(self) -> None:
         backup = sync.backup_current(self.server)

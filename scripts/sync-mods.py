@@ -684,6 +684,28 @@ def apply_plan(server: Server, plan: Plan) -> None:
     write_mods_txt(server.root)
 
 
+def name_clashes(server: Server, plan: Plan) -> list[str]:
+    """The files the plan would copy over a different mod that the server keeps."""
+    replaced = {c.old.rel for c in plan.mod_changes if c.old is not None}
+
+    def clashes(new: ModInfo) -> bool:
+        target = server.root / "mods" / new.rel
+        if new.rel in replaced or not target.exists():
+            return False
+        if not target.is_file():
+            return True
+        if filecmp.cmp(target, new.path, shallow=False):
+            return False
+        # Kept as another profile mod's file, under a different name.
+        if any(filecmp.cmp(target, mod.path, shallow=False) for mod in plan.unchanged):
+            return True
+        # The same mod is an ordinary update: with two files of one mod in the profile, the
+        # plan can miss that the server has this one.
+        return read_mod(target, new.rel).mod_id != new.mod_id
+
+    return sorted(c.new.rel for c in plan.mod_changes if clashes(c.new))
+
+
 def write_mods_txt(root: Path) -> None:
     """Record the server's mod jars, one per line, so mod changes show up in git."""
     names = [rel for _, rel in mod_files(root / "mods")] + disabled_files(root / "mods")
@@ -720,6 +742,18 @@ def main() -> int:
     if not plan.mod_changes and not plan.config_changes:
         print("Nothing to do: the server already matches the profile.")
         return 0
+    clashes = name_clashes(server, plan)
+    if clashes:
+        print(
+            "Not syncing: the server keeps a different mod under the same file name as these from "
+            "the profile, and would lose it:\n"
+            + "".join(f"  mods/{rel}\n" for rel in clashes)
+            + "In the server's mods folder, rename those files (or remove one that is only an old "
+            "version of the same mod), then sync again. "
+            "Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 1
     if args.dry_run:
         print("Dry run: nothing was changed.")
         return 0

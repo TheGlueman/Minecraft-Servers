@@ -518,6 +518,16 @@ class MakeServer(Fakes):
             self.make("fine", "Emily", ram="lots")
         self.assertEqual(sorted(p.name for p in self.servers.iterdir()), ["existing"])
 
+    def test_a_line_break_in_the_name_is_no_command(self) -> None:
+        ran = self.root / "ran"
+        for number, line_break in enumerate(("\n", "\r\n")):
+            pack = f"Pack{line_break}touch '{ran}' #"
+            self.curseforge_instance(f"Bad{number}", pack, "1.20.1", "fabric-0.16.9-1.20.1")
+            self.fabric_downloads("1.20.1", "0.16.9")
+            self.make(f"bad-{number}", f"Bad{number}", no_mods=True)
+            self.assertEqual(self.conf(f"bad-{number}")["NAME"], f"bad-{number}")
+            self.assertFalse(ran.exists())
+
     def test_odd_profile_paths_survive_bash(self) -> None:
         for path in (self.home / 'a "quote" $x', self.root / "outside it's"):
             with self.subTest(path=path):

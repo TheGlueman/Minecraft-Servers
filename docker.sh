@@ -438,7 +438,7 @@ shutdown() {
 # (the live excludes: mod jars, logs, cache, Distant Horizons...) from the current data/,
 # wherever the backup has nothing of its own in its place. Needs read_config.
 keep_unbacked() {
-    local new=$1 patterns pattern find_args=() path rel
+    local new=$1 patterns pattern find_args=() path rel keep=()
     IFS=',' read -ra patterns <<<"${excludes:-}"
     for pattern in "${patterns[@]}"; do
         # Temporary files are left out of backups, but are not worth keeping either.
@@ -450,8 +450,16 @@ keep_unbacked() {
     while IFS= read -r -d '' path; do
         rel=${path#"$data_dir"/}
         [[ -e "$new/$rel" || -L "$new/$rel" ]] && continue
-        mkdir -p -- "$(dirname -- "$new/$rel")" && cp -a --reflink=auto -- "$path" "$new/$rel" || return 1
+        # SQLite's side files (unsaved changes, after a crash) belong to one exact version of
+        # their database: beside the backup's older one they would corrupt it.
+        [[ "$rel" == *-@(wal|shm|journal) && -e "$new/${rel%-*}" ]] && continue
+        keep+=("$rel")
     done < <(find "$data_dir" -mindepth 1 \( "${find_args[@]}" \) -prune -print0)
+    # Copied only once all are chosen, so a database copied here still gets its side files.
+    for rel in "${keep[@]}"; do
+        mkdir -p -- "$(dirname -- "$new/$rel")" \
+            && cp -a --reflink=auto -- "$data_dir/$rel" "$new/$rel" || return 1
+    done
 }
 
 # restore_backup ARCHIVE NO_BACKUP START: back up the current state, put ARCHIVE back, and
@@ -661,8 +669,15 @@ case "$action" in
             flock "$lock" true
         fi
         printf 'Making a live backup of %s into %s...\n' "$name" "$backup_dir"
-        compose exec -T -e BACKUP_KIND=manual backups backup now
-        exit $?
+        manual_backups() { find "$backup_dir/" -maxdepth 1 -name '*-manual.tar.gz' | sort; }
+        before=$(manual_backups)
+        compose exec -T -e BACKUP_KIND=manual backups backup now || exit $?
+        # The image exits 0 even when the backup failed, so look for the new file.
+        if [[ -z "$(comm -13 <(printf '%s\n' "$before") <(manual_backups))" ]]; then
+            printf 'Error: the backup FAILED, so there is no new backup. The reason is above.\n' >&2
+            exit 1
+        fi
+        exit 0
         ;;
     restore)
         backup='' no_backup=false start=false
