@@ -724,6 +724,21 @@ class TestWeb(unittest.TestCase):
             self.request("GET", "/api/state", headers={"Sec-Fetch-Site": "same-origin"})[0], 200
         )
 
+    def test_a_link_on_another_website_opens_the_page(self) -> None:
+        link = {
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        }
+        self.assertEqual(self.request("GET", "/", headers=link)[0], 200)
+        # Only the page itself, and only in a tab of its own.
+        self.assertEqual(self.request("GET", "/api/log/test-one", headers=link)[0], 403)
+        self.assertEqual(self.request("POST", "/", headers=link)[0], 403)
+        frame = {**link, "Sec-Fetch-Dest": "iframe"}
+        self.assertEqual(self.request("GET", "/", headers=frame)[0], 403)
+        fetched = {**link, "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "empty"}
+        self.assertEqual(self.request("GET", "/", headers=fetched)[0], 403)
+
     def test_log_stream(self) -> None:
         status, body = self.request("GET", "/api/log/test-one")
         self.assertEqual(status, 200)

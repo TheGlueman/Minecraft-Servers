@@ -138,6 +138,7 @@ class Handler(BaseHTTPRequestHandler):
 
         The Host check stops DNS-rebinding tricks; the Sec-Fetch-Site check stops other
         websites open in the browser from loading the API (each log view starts a process).
+        A link to the page itself, tapped in a chat or an email, is fine.
         """
         if self.through_proxy():
             if not self.remote_ok():
@@ -150,10 +151,22 @@ class Handler(BaseHTTPRequestHandler):
         elif self.headers.get("Host", "") not in self.app.allowed_hosts:
             self.error(HTTPStatus.FORBIDDEN, f"Open this page as http://localhost:{self.app.port}")
             return False
-        if self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none"):
+        if (
+            self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none")
+            and not self.link_to_page()
+        ):
             self.error(HTTPStatus.FORBIDDEN, "Requests must come from the page itself.")
             return False
         return True
+
+    def link_to_page(self) -> bool:
+        """Whether this opens the page itself in a tab (not in a frame on another website)."""
+        return (
+            self.command == "GET"
+            and urlsplit(self.path).path == "/"
+            and self.headers.get("Sec-Fetch-Mode") == "navigate"
+            and self.headers.get("Sec-Fetch-Dest") == "document"
+        )
 
     def same_origin(self) -> bool:
         """Changes only from this page: other websites open in the browser can't send them.
